@@ -896,7 +896,10 @@ bool Mixer::render(qint64 first, int count, int rate, int channels, Samples &out
         Samples part;
         if (!s.segment(at, int(end - at), rate, channels, part, error, taps) || interrupted()) {
             rollBack();
-            if (error && error->isEmpty()) *error = RenderScope::cancelled() ? QStringLiteral("Cancelled") : RenderScope::current()->error();
+            if (error && error->isEmpty())
+                *error = RenderScope::cancelled() ? QStringLiteral("Cancelled")
+                         : RenderScope::current() ? RenderScope::current()->error() : QString();
+            if (error && error->isEmpty()) *error = QStringLiteral("The sound could not be mixed.");
             return false;
         }
         std::copy(part.begin(), part.end(), out.begin() + (at - first) * channels);

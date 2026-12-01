@@ -1373,6 +1373,16 @@ struct TimelineRenderer::State {
 
     // ------------------------------------------------------------ layers
 
+    // The clip's scale onto this frame. At its original size a picture's
+    // pixels are the whole frame's: drawn smaller (a reduced viewer), it is
+    // drawn smaller by as much, not over more of the frame.
+    Scale fitted(const QVariantMap &e, const Shown &s, double W, double H) const {
+        Scale scale = scaleInto(scalingOf(e), s.width, s.height, s.aspect / pixelAspect(), W, H);
+        const QSize whole = wholeSize();
+        if (scalingOf(e) == Scaling::Original && !whole.isEmpty()) { scale.x *= W / whole.width(); scale.y *= H / whole.height(); }
+        return scale;
+    }
+
     // The clip as a layer: fit into the frame keeping its shape, cropped in
     // frame coordinates, flipped, then moved, scaled and turned about its
     // anchor, then faded. As the clip stack does it, in its default order.
@@ -1384,7 +1394,7 @@ struct TimelineRenderer::State {
         // its effects or a soft crop), and maybe cropped there too.
         if (flipped) bypass << QStringLiteral("flip");
         if (cropped) bypass << QStringLiteral("crop");
-        const auto scale = scaleInto(scalingOf(e), s.width, s.height, s.aspect / pixelAspect(), W, H);
+        const auto scale = fitted(e, s, W, H);
         const double fw = s.width * scale.x, fh = s.height * scale.y;
         double x0 = (W - fw) / 2, y0 = (H - fh) / 2, x1 = x0 + fw, y1 = y0 + fh;
         const double fx0 = x0, fy0 = y0;
@@ -1637,7 +1647,7 @@ struct TimelineRenderer::State {
     std::optional<Shown> canvas(const QVariantMap &e, int local, const Shown &s, const QString &role, bool mask, QString *error) {
         const double W = size.width(), H = size.height();
         const QString name = e.value("name", e.value("path")).toString();
-        const auto scale = scaleInto(scalingOf(e), s.width, s.height, s.aspect / pixelAspect(), W, H);
+        const auto scale = fitted(e, s, W, H);
         engine::Layer l;
         l.source = s.source;
         l.w = float(s.width * scale.x);
@@ -2048,6 +2058,11 @@ void TimelineRenderer::setMediaSources(const QVariantMap &sources) {
     if (d->mediaSources == sources) return;
     d->mediaSources = sources;
     d->nests.clear();  // their clips take these settings when read again
+    // Pictures made with the old settings (a nested clip's input colour
+    // space, say) are not shown again, as when the entries change.
+    ++d->generation;
+    d->shown.clear();
+    d->sides.clear();
 }
 
 void TimelineRenderer::configure(const QVariantList &entries, const QVariantList &tracks, const QVariantMap &project,

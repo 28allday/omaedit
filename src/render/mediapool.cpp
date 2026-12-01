@@ -693,8 +693,11 @@ MediaPool::Entry *MediaPool::opened(const QString &path, const QString &stamp, Q
 }
 
 // A file that is not as it was when opened: its sources read what is gone.
+// One the frame being drawn already holds stays until that frame is done
+// (its reader is in hand); none of them is chosen again.
 void MediaPool::dropChanged(const QString &path, const QString &stamp) {
-    m_sources.erase(std::remove_if(m_sources.begin(), m_sources.end(), [&](const Entry &e) { return e.path == path && e.stamp != stamp; }),
+    m_sources.erase(std::remove_if(m_sources.begin(), m_sources.end(),
+                                   [&](const Entry &e) { return e.path == path && e.stamp != stamp && e.frame != m_frame; }),
                     m_sources.end());
 }
 
@@ -703,7 +706,7 @@ MediaSource *MediaPool::source(const QString &path, QString *error) {
     dropChanged(path, now);
     Entry *found = nullptr;
     for (Entry &e : m_sources)
-        if (e.path == path && (!found || e.used > found->used)) found = &e;
+        if (e.path == path && e.stamp == now && (!found || e.used > found->used)) found = &e;
     if (!found) found = opened(path, now, error);
     if (!found) return nullptr;
     found->used = ++m_clock;
@@ -718,7 +721,7 @@ MediaSource *MediaPool::sourceAt(const QString &path, double seconds, QString *e
     for (Entry &e : m_sources) {
         // Pictures away from the playhead have sources of their own: the
         // playhead's stay where playing left them.
-        if (e.path != path || e.aside != m_aside) continue;
+        if (e.path != path || e.aside != m_aside || e.stamp != now) continue;
         ++count;
         const double at = e.source->position();
         // Already there, or (one this frame has not read from) playing up to

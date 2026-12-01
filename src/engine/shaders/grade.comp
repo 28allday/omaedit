@@ -55,7 +55,8 @@ vec3 correct(vec3 rgb) {
         v *= T(Exposure);
         v = (v - max(0.0, black)) / max(0.01, 1.0 - max(0.0, white) - max(0.0, black));
         v = v * (1.0 + min(0.0, white) - max(0.0, -black)) + max(0.0, -black);
-        o[c] = curveAt(Master, curveAt(Red + c, v, v), v);
+        float ch = curveAt(Red + c, v, v);
+        o[c] = curveAt(Master, ch, ch); // no master curve: the channel's own
     }
     int flags = int(T(Flags));
     float lum = luminance(o);

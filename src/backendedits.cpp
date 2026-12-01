@@ -1303,9 +1303,7 @@ void Backend::setEditTakes(const QString &takes) {
     const int index = takesNames().indexOf(takes);
     if (index < 0 || index == m_editTakes)
         return;
-    m_editTakes = index;
-    if (!qApp || !qApp->property("omaedit.agent").toBool())
-        QSettings().setValue(QStringLiteral("edit/takes"), takes);
+    m_editTakes = index; // for this run only: a new window starts with both
     emit editTakesChanged();
     setStatus(index == EditTakes::Picture ? tr("Edits use the picture only")
               : index == EditTakes::Sound ? tr("Edits use the sound only")

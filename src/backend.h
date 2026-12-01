@@ -1660,8 +1660,9 @@ signals:
     void setClipMarkersRequested(int track, int index, const QVariantList &markers);
     void editClipMarkerRequested(int track, int index, const QVariantMap &marker, bool remove);
     void importCaptionsRequested(const QVariantList &cues, const QVariantMap &style, const QVariantMap &language);
+    // `language`: a caption track's (split, joined), so they stay on a track of it.
     void placeCaptionsRequested(const QVariantList &cues, const QVariantMap &style,
-                                const QVariantList &remove, const QString &label);
+                                const QVariantList &remove, const QString &label, const QVariantMap &language = {});
     void captionStyleRequested(const QVariantMap &styles, bool everyCaption);
     void restyleCaptionRequested(int index, const QVariantMap &style, const QVariantList &place, const QString &label);
     void captionSpeakerRequested(const QVariantList &indices, const QString &speaker, const QVariantMap &settings);

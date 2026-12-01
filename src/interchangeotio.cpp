@@ -184,6 +184,7 @@ bool readOtio(const QString &path, Document *doc, QString *error) {
                 out.speed = speed;
                 const double a = qAbs(speed);
                 const auto range = clip->source_range() ? *clip->source_range() : clip->available_range(&err);
+                qint64 rebase = 0; // another tool's times in the media's timecode: from its first frame
                 out.sourceIn = int(qRound64(frames(range.start_time(), fps) / a)) + pendingIn;
                 if (auto *ext = dynamic_cast<otio::ExternalReference *>(clip->media_reference())) {
                     const QUrl url(qstr(ext->target_url()));
@@ -193,7 +194,10 @@ bool readOtio(const QString &path, Document *doc, QString *error) {
                     if (out.sourceTimecodeFrames < 0 && ext->available_range() && ext->available_range()->start_time().value() > 0) {
                         // Media that starts at a timecode: the clip's start is expressed in that timecode.
                         out.sourceTimecodeFrames = frames(ext->available_range()->start_time(), fps);
-                        out.sourceIn = int(qRound64(frames(range.start_time(), fps) / a)) + pendingIn; // producer frames come out of toEntries' timecode subtraction
+                        // In frames from the media's first (toEntries takes them so,
+                        // and moves them by any difference from the file's own timecode).
+                        rebase = out.sourceTimecodeFrames;
+                        out.sourceIn = int(qRound64((frames(range.start_time(), fps) - rebase) / a)) + pendingIn;
                     }
                     if (out.name.isEmpty()) out.name = QFileInfo(out.path).fileName();
                 } else if (auto *gen = dynamic_cast<otio::GeneratorReference *>(clip->media_reference())) {
@@ -205,7 +209,7 @@ bool readOtio(const QString &path, Document *doc, QString *error) {
                 }
                 out.audioOnly = track.kind == Track::Audio;
                 for (const auto &m : clip->markers())
-                    if (m) out.markers.append({int(qRound64((frames(range.start_time(), fps) + frames(m->marked_range().start_time(), fps)) / a)), qstr(m->name()), m->color() == otio::Marker::Color::red ? QStringLiteral("todo") : QString()});
+                    if (m) out.markers.append({int(qRound64((frames(range.start_time(), fps) - rebase + frames(m->marked_range().start_time(), fps)) / a)), qstr(m->name()), m->color() == otio::Marker::Color::red ? QStringLiteral("todo") : QString()});
                 const QVariantMap extras = editorExtras(clip->metadata());
                 for (auto e = extras.constBegin(); e != extras.constEnd(); ++e) out.extras.insert(e.key(), e.value());
             } else if (dynamic_cast<otio::Gap *>(item)) {

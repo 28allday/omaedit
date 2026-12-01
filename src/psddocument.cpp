@@ -336,6 +336,9 @@ QImage PsdDocument::readLayer(int index) const {
     }
     for (const QByteArray &data : std::as_const(colour)) if (data.isEmpty()) return {};
     if (record.maskOff) mask.clear();
+    // A mask with no pixels of its own (an untouched "Hide All" or "Reveal
+    // All") is its default colour everywhere.
+    const bool plainMask = !record.maskOff && record.mask.isEmpty();
     QImage image(m_size, bytes == 2 ? QImage::Format_RGBA64 : QImage::Format_RGBA8888);
     if (image.isNull()) return {};
     image.fill(Qt::transparent);
@@ -348,8 +351,8 @@ QImage PsdDocument::readLayer(int index) const {
             if (colours >= 3) { g = sample(colour[1], at, bytes); b = sample(colour[2], at, bytes); }
             if (colours == 4) inkToLight(r, g, b, sample(colour[3], at, bytes), top);
             qint64 a = alpha.isEmpty() ? top : sample(alpha, at, bytes);
-            if (!mask.isEmpty()) {
-                const int m = record.mask.contains(x, y)
+            if (!mask.isEmpty() || plainMask) {
+                const int m = !mask.isEmpty() && record.mask.contains(x, y)
                     ? sample(mask, qsizetype(y - record.mask.top()) * record.mask.width() + (x - record.mask.left()), bytes)
                     : (bytes == 2 ? record.maskDefault * 257 : record.maskDefault);
                 a = a * m / top;

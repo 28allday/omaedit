@@ -74,8 +74,12 @@ void Backend::continueCaptionQueue(bool ok) {
     QTimer::singleShot(0, this, [this] {
         while (!m_captionQueue.isEmpty()) {
             for (int i = 0; i < m_library.size(); ++i)
-                if (m_library.at(i).toMap().value(QStringLiteral("path")).toString() == m_captionQueue.first()) { transcribe(i); return; }
-            m_captionTried.append(m_captionQueue.takeFirst()); // left the library meanwhile
+                if (m_library.at(i).toMap().value(QStringLiteral("path")).toString() == m_captionQueue.first()) {
+                    transcribe(i);
+                    if (m_transcriber->active()) return; // its end comes back here
+                    break; // refused (offline, or no sound): passed over
+                }
+            m_captionTried.append(m_captionQueue.takeFirst()); // left the library meanwhile, or refused
         }
         generateCaptionsNow(true);
     });
@@ -675,10 +679,20 @@ bool Backend::addCaption() {
     return true;
 }
 
+// A caption track's language as placing takes it (none: the plain caption
+// tracks).
+static QVariantMap captionLanguageOf(const QVariantList &tracks, int track) {
+    const QVariantMap language = tracks.value(track).toMap().value(QStringLiteral("mix")).toMap().value(QStringLiteral("language")).toMap();
+    const QString code = language.value(QStringLiteral("code")).toString();
+    return code.isEmpty() || code == QStringLiteral("und") ? QVariantMap() : language;
+}
+
 bool Backend::splitCaption(int connectedIndex) {
     if (m_exporting || connectedIndex < 0 || connectedIndex >= m_connected.size()) return false;
     const QVariantMap entry = m_connected.at(connectedIndex).toMap();
     if (!entry.value(ClipKey::caption).toBool()) { setStatus(tr("Select a caption to split")); return false; }
+    const int captionTrack = entry.value(ClipKey::track).toInt();
+    if (m_tracks.value(captionTrack).toMap().value(QStringLiteral("locked")).toBool()) { setStatus(tr("That caption track is locked")); return false; }
     QStringList lines;
     for (const QString &line : entry.value(ClipKey::title).toString().split(QLatin1Char('\n')))
         if (!line.trimmed().isEmpty()) lines.append(line.trimmed());
@@ -696,7 +710,8 @@ bool Backend::splitCaption(int connectedIndex) {
         cues.append(QVariantMap{{QStringLiteral("start"), at}, {QStringLiteral("frames"), share}, {QStringLiteral("text"), lines.at(i)}});
         at += share; left -= share;
     }
-    emit placeCaptionsRequested(cues, Timeline::titleStyleOf(entry), {connectedIndex}, tr("Split caption"));
+    emit placeCaptionsRequested(cues, Timeline::titleStyleOf(entry), {connectedIndex}, tr("Split caption"),
+                                captionLanguageOf(m_tracks, captionTrack));
     setStatus(tr("Split into %n caption(s)", nullptr, lines.size()));
     return true;
 }
@@ -718,6 +733,7 @@ bool Backend::joinCaptions(const QVariantList &indices) {
             chosen.append({e.value(ClipKey::start).toInt(), i});
     }
     if (chosen.size() < 2) { setStatus(tr("Select two or more captions on one caption track to join")); return false; }
+    if (m_tracks.value(track).toMap().value(QStringLiteral("locked")).toBool()) { setStatus(tr("That caption track is locked")); return false; }
     std::sort(chosen.begin(), chosen.end());
     QStringList words;
     QVariantList remove;
@@ -732,7 +748,7 @@ bool Backend::joinCaptions(const QVariantList &indices) {
     const int start = chosen.first().first;
     emit placeCaptionsRequested({QVariantMap{{QStringLiteral("start"), start}, {QStringLiteral("frames"), end - start},
                                              {QStringLiteral("text"), words.join(QLatin1Char(' '))}}},
-                                Timeline::titleStyleOf(first), remove, tr("Join captions"));
+                                Timeline::titleStyleOf(first), remove, tr("Join captions"), captionLanguageOf(m_tracks, track));
     setStatus(tr("Joined %n caption(s)", nullptr, chosen.size()));
     return true;
 }
@@ -822,6 +838,9 @@ bool Backend::generateCaptionsNow(bool afterTranscribing) {
         if (twoSpeakers) for (const QString &path : std::as_const(missing)) m_twoChannelTranscripts.insert(path);
         for (int i = 0; i < m_library.size(); ++i)
             if (m_library.at(i).toMap().value(QStringLiteral("path")).toString() == missing.first()) { transcribe(i); break; }
+        // The first refused (offline, or no sound): the queue goes on past it,
+        // so nothing is left waiting for a transcription that never ends.
+        if (!m_transcriber->active()) continueCaptionQueue(true);
         setStatus(tr("Transcribing %n clip(s) first; the captions follow when that is done", nullptr, missing.size()));
         return true;
     }

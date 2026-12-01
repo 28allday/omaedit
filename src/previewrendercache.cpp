@@ -942,16 +942,21 @@ QImage PreviewRenderCache::shown(int frame, const QSize &draw, const QVariantMap
     c.engine->compositeInto(c.viewer, dw, dh, {layer}, {0, 0, 0, 0});
     c.engine->renderSourceFilters(c.viewer, 0);
     // Pictures used again once the viewer has let go of them.
-    QImage pixels;
+    // (Written and tagged in the pool's own copy, held by nothing else, so
+    // neither the pixels nor the tags copy the picture; what is returned
+    // shares it.)
+    QImage *slot = nullptr;
     for (QImage &spare : c.spares)
-        if (spare.width() == dw && spare.height() == dh && spare.isDetached()) { spare.bits(); pixels = spare; break; }
-    if (pixels.isNull()) {
-        pixels = QImage(dw, dh, QImage::Format_ARGB32_Premultiplied);
-        if (pixels.isNull()) return {};
+        if (spare.width() == dw && spare.height() == dh && spare.isDetached()) { slot = &spare; break; }
+    if (!slot) {
+        QImage made(dw, dh, QImage::Format_ARGB32_Premultiplied);
+        if (made.isNull()) return {};
         if (c.spares.size() >= 6) c.spares.erase(c.spares.begin());
-        c.spares.push_back(pixels);
+        c.spares.push_back(std::move(made));
+        slot = &c.spares.back();
     }
-    if (pixels.bytesPerLine() != qsizetype(dw) * 4 || !c.engine->readSourceShown(c.viewer, dw, dh, const_cast<uchar *>(pixels.constBits()))) return {};
+    QImage &pixels = *slot;
+    if (pixels.bytesPerLine() != qsizetype(dw) * 4 || !c.engine->readSourceShown(c.viewer, dw, dh, pixels.bits())) return {};
     const auto tag = [&pixels](const QString &key, const QString &value) { if (pixels.text(key) != value) pixels.setText(key, value); };
     tag(QStringLiteral("omaedit.shown"), QStringLiteral("1"));
     tag(QStringLiteral("omaedit.pixelAspect"), tags.value(QStringLiteral("omaedit.pixelAspect"), QStringLiteral("1")).toString());
@@ -1161,7 +1166,7 @@ void PreviewRenderCache::run() {
             for (;;) {
                 const qsizetype first = qsizetype(nextRun.fetch_add(1)) * run;
                 if (stopped || first >= qsizetype(order.size())) {
-                    if (writer && !stopped && !writer->finish(&problem) && !stopped) fail(problem);
+                    if (writer && !stopped && !writer->finish(&problem) && !stopped) { fail(problem); stopped = true; } // trailing frames missing: not completed
                     return;
                 }
                 if (!timeline) { // built on taking the first run

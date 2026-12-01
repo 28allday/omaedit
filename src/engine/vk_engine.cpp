@@ -1492,11 +1492,12 @@ VkDescriptorPool VkEngine::makeDescriptorPool() {
 // A set for this frame's work, from the pools reset at each begin().
 VkDescriptorSet VkEngine::allocateSet(VkDescriptorSetLayout layout) {
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = m_descPool;
+    // From the pool now in use: the first, or the last extra one taken.
+    ai.descriptorPool = m_extraUsed > 0 ? m_extraPools[m_extraUsed - 1] : m_descPool;
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &layout;
     VkDescriptorSet set = VK_NULL_HANDLE;
-    // The first pool full: the next, made if need be.
+    // That pool full: the next, made if need be.
     while (vkAllocateDescriptorSets(m_device, &ai, &set) != VK_SUCCESS) {
         if (m_extraUsed == m_extraPools.size()) {
             const VkDescriptorPool more = makeDescriptorPool();
@@ -2367,6 +2368,8 @@ bool VkEngine::runPlan(Source::Step &st, const GradePlan &plan, const Image &inp
                 if (!filterImage(found.out, w, h) || !recordGuided(*a, found, f, q) || !begin()) return false;
                 a = &found.out;
                 has = 1;
+            } else if (!begin()) {
+                return false; // the flush above ended the recording: the keyed-everything pass needs it again
             }
         }
         if (op.kind == GradeOp::Kind::Program) {
@@ -3538,12 +3541,8 @@ bool VkEngine::outputOf(const Image &picture, const OutputColour &colour, YuvFra
         if (m_lost) return false;
         took[mode < 0 ? 0 : mode] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     }
+    // (Not calibrating, the loop above made the one readback.)
     if (calibrate) m_readbackMode = took[1] < took[0] ? 1 : 0;
-    if (!calibrate) {
-        if (!recordReadback(picture, colour, out, m_yuvDevice, m_yuvHost, &planes)) return false;
-        flush();
-        if (m_lost) return false;
-    }
     copyOutput(m_yuvHost, planes, out);
     return true;
 }

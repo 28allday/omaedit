@@ -772,8 +772,11 @@ bool Sink::finish(QString *error) {
     if (s.audio && !s.send(s.audio, s.audioStream, nullptr, error)) return false;
     const int trailer = av_write_trailer(s.format);
     if (trailer < 0) { *error = QStringLiteral("The file could not be finished: ") + averror(trailer); return false; }
-    if (s.opened) avio_closep(&s.format->pb);
+    // Closing can still fail (a network or FUSE disk reports a lost write
+    // there): the file is not finished then.
+    const int closed = s.opened ? avio_closep(&s.format->pb) : 0;
     s.opened = false;
+    if (closed < 0) { *error = QStringLiteral("The file could not be finished: ") + averror(closed); return false; }
     return true;
 }
 

@@ -290,7 +290,8 @@ static QImage correctImpl(const QImage &image, const QVariantMap &node,
             std::max(.01, 1 - std::max(0., white) - std::max(0., black));
         v = v * (1 + std::min(0., white) - std::max(0., -black)) +
             std::max(0., -black);
-        rgb[c] = sample(master, sample(channels[c], v, v), v);
+        const double ch = sample(channels[c], v, v);
+        rgb[c] = sample(master, ch, ch); // no master curve: the channel's own
       }
       const double lum = luminance(rgb);
       if (chromaActive) {

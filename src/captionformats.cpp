@@ -785,7 +785,7 @@ QVariantList readItt(const QString &text, double fps, QString *language, bool *f
                 if (const QString v = attr(a, "subFrameRate"); !v.isEmpty()) subFrameRate = qMax(1.0, v.toDouble());
                 if (const QString v = attr(a, "tickRate"); !v.isEmpty()) tickRate = v.toDouble();
                 if (const QStringList m = attr(a, "frameRateMultiplier").split(QLatin1Char(' '), Qt::SkipEmptyParts); m.size() == 2
-                    && m.at(1).toDouble() > 0)
+                    && m.at(0).toDouble() > 0 && m.at(1).toDouble() > 0 && std::isfinite(m.at(0).toDouble() / m.at(1).toDouble()))
                     multiplier = m.at(0).toDouble() / m.at(1).toDouble();
             }
             if (name == QLatin1String("br") && inP) { words += QLatin1Char('\n'); }

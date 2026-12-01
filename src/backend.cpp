@@ -181,11 +181,9 @@ void Backend::wireFileChooser() {
 
 // Placing clips, titles and generators on the timeline.
 void Backend::wireClipPlacement() {
-    // What an edit takes is the editor's standing choice, kept between runs.
+    // What an edit takes is the editor's choice for this run: every window
+    // starts with picture and sound.
     // A script's edits never follow it: they say what they take.
-    if (!qApp || !qApp->property("omaedit.agent").toBool())
-        m_editTakes = qMax(0, QStringList{QStringLiteral("both"), QStringLiteral("picture"), QStringLiteral("sound")}
-                                  .indexOf(QSettings().value(QStringLiteral("edit/takes")).toString()));
     connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
     connect(this, &Backend::importRequested, m_worker, &PlayerWorker::importClip);
     connect(this, &Backend::previewRequested, m_worker, &PlayerWorker::openPreview);
@@ -484,8 +482,9 @@ void Backend::wireTimelines() {
     connect(this, &Backend::editClipMarkerRequested, m_worker, &PlayerWorker::editClipMarker);
     connect(this, &Backend::importCaptionsRequested, m_worker, &PlayerWorker::importCaptions);
     connect(this, &Backend::placeCaptionsRequested, m_worker,
-            [worker = m_worker](const QVariantList &cues, const QVariantMap &style, const QVariantList &remove, const QString &label) {
-        worker->placeCaptions(cues, style, remove, label);
+            [worker = m_worker](const QVariantList &cues, const QVariantMap &style, const QVariantList &remove, const QString &label,
+                                const QVariantMap &language) {
+        worker->placeCaptions(cues, style, remove, label, language);
     });
     connect(this, &Backend::splitManyRequested, m_worker, &PlayerWorker::splitMany);
     connect(this, &Backend::setMixAlignRequested, m_worker, &PlayerWorker::setMixAlign);
@@ -1121,7 +1120,7 @@ bool Backend::hasPendingWork() const {
     }
     // A load is not settled until the worker has named the opened project's
     // timelines (it always answers: see PlayerWorker::loadProject).
-    return m_sequencesEchoPending || projectBusy() || busy() || m_mediaTasks->running() ||
+    return m_sequencesEchoPending || projectBusy() || busy() || !m_restorePending.isEmpty() || m_mediaTasks->running() ||
            m_soundLibrary->scanning() || m_projectArchive->busy() ||
            (m_renderQueue->active() &&
             m_renderQueue->job(m_renderQueue->activeJob()).value("status") != "paused") ||

@@ -567,6 +567,7 @@ QImage Timeline::isolatedFrameAt(int track, int index, int clipFrame, QString *e
             if(render::engineLost(m_engine.get())){m_renderer.reset();m_engine.reset();}  // see configureEngineRenderer
             if(!m_engine)m_engine=m_engineOnCpu?engine::createCpuEngine():render::createEngine();
             render::TimelineRenderer renderer(*m_engine);
+            renderer.setMediaSources(m_mediaSources);  // nested clips take the media's own settings, as when drawn
             renderer.configure({isolated},{},project,QSize(width(),height()),fps());
             if(renderer.unsupported().isEmpty()){frame=renderer.working(clipFrame,&problem).pixels();drawn=true;}
         }

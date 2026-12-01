@@ -72,7 +72,10 @@ QVariantList checkOutputs(const QVariantList &jobs, const QStringList &reserved)
     QVariantList checks;
     for (const auto &value : jobs) {
         const auto job = value.toMap();
+        // An image sequence's output is a folder of its frames.
+        const bool sequence = !sequenceFormat(job.value("spec").toMap()).isEmpty();
         for (const auto &path : outputPaths(job.value("path").toString(), job.value("spec").toMap())) {
+            const bool folder = sequence && path == job.value("path").toString();
             const QFileInfo file(path);
             const auto key = outputKey(path);
             QVariantMap row{{"level", "ok"}, {"text", QCoreApplication::translate("ExportSpec", "Save location is writable")}};
@@ -80,7 +83,8 @@ QVariantList checkOutputs(const QVariantList &jobs, const QStringList &reserved)
             else if (path.isEmpty()) row = {{"level", "error"}, {"text", QCoreApplication::translate("ExportSpec", "No file name")}};
             else if (!file.dir().exists()) row = {{"level", "error"}, {"text", QCoreApplication::translate("ExportSpec", "Save location does not exist")}};
             else if (!QFileInfo(file.absolutePath()).isWritable()) row = {{"level", "error"}, {"text", QCoreApplication::translate("ExportSpec", "Save location is not writable")}};
-            else if (file.isDir()) row = {{"level", "error"}, {"text", QCoreApplication::translate("ExportSpec", "A folder occupies %1").arg(path)}};
+            else if (folder && file.exists() && !file.isDir()) row = {{"level", "error"}, {"text", QCoreApplication::translate("ExportSpec", "A file occupies %1").arg(path)}};
+            else if (file.isDir() && !folder) row = {{"level", "error"}, {"text", QCoreApplication::translate("ExportSpec", "A folder occupies %1").arg(path)}};
             else if (file.exists() || file.isSymLink()) row = {{"level", "warning"},
                 {"text", QCoreApplication::translate("ExportSpec", "%1 exists and will be replaced").arg(path)}, {"overwritePath", key}};
             seen.insert(key);
@@ -156,8 +160,10 @@ QVariantList jobs(const QString &name,const QString &path,const QVariantMap &inp
         if(result.size()>=1000){if(error)*error=QCoreApplication::translate("ExportSpec", "This batch exceeds 1,000 jobs; increase the split duration.");return {};}
         auto settings=spec;settings["rangeIn"]=a;settings["rangeOut"]=qMin(end,a+split-1);
         const QString suffix=split<end-start+1?QString("_part%1").arg(part,3,10,QChar('0')):QString();
-        const QString base=info.dir().filePath(info.completeBaseName()+suffix);
-        add(name+suffix,base+"."+info.suffix(),settings);
+        // (A sequence is a folder: its whole name, a dot of its own kept, and no suffix.)
+        const bool folder=!sequenceFormat(spec).isEmpty();
+        const QString base=folder?path+suffix:info.dir().filePath(info.completeBaseName()+suffix);
+        add(name+suffix,folder?base:base+"."+info.suffix(),settings);
         labelsUsed.clear();
         const bool byCategory=spec.value("stemsBy").toString()=="category";
         // (The stem of the sounds with no category is named first: a
@@ -400,7 +406,7 @@ bool preciseMezzanine(const QVariantMap &spec) {
 
 bool embedsSubtitles(const QVariantMap &spec) {
     return str(spec, "subtitles") == QStringLiteral("embed")
-           && !spec.value(QStringLiteral("captionCues")).toList().isEmpty();
+           && !captionTracksOf(spec).isEmpty(); // every track the mux writes
 }
 
 // ── Colour ───────────────────────────────────────────────────────────────
@@ -1549,7 +1555,18 @@ QVariantList validate(const QVariantMap &in, const QVariantMap &ctx) {
     bool formatOk = true;
     auto bad = [&](const QString &text) { out.append(row(QStringLiteral("error"), text)); formatOk = false; };
     auto warn = [&](const QString &text) { out.append(row(QStringLiteral("warning"), text)); };
-    if (video) {
+    const QString stills = sequenceFormat(spec);
+    if (video && !stills.isEmpty()) {
+        // A numbered image sequence: still pictures, none of a film codec's
+        // rules (any size; PNG, TIFF and OpenEXR keep transparency).
+        if (spec.value(QStringLiteral("alpha")).toBool() && stills == QStringLiteral("jpeg"))
+            bad(QCoreApplication::translate("ExportSpec", "JPEG keeps no transparency: choose PNG, TIFF or OpenEXR"));
+        const int w = spec.value(QStringLiteral("width")).toInt(), h = spec.value(QStringLiteral("height")).toInt();
+        if ((w > 0) != (h > 0) || w < 0 || h < 0)
+            bad(QCoreApplication::translate("ExportSpec", "Resolution needs both a width and a height"));
+        if (formatOk)
+            out.append(row(QStringLiteral("ok"), QCoreApplication::translate("ExportSpec", "Video settings are valid")));
+    } else if (video) {
         if (container == QStringLiteral("mp4")) {
             if (v == QStringLiteral("prores") || v == QStringLiteral("dnxhr") || v == QStringLiteral("ffv1"))
                 bad(QCoreApplication::translate("ExportSpec", "%1 cannot go in an MP4 — choose MOV or MKV").arg(codecTitle(v)));

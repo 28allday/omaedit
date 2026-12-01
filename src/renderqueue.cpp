@@ -828,7 +828,10 @@ int RenderQueue::duplicateJob(int id) {
     const QFileInfo original(j.value("path").toString());
     QString path;
     for(int n=1;;++n) {
-        path=original.dir().filePath(original.completeBaseName()+QString("_copy%1.").arg(n)+original.suffix());
+        // (A sequence's folder: its whole name and a number, no suffix.)
+        path=ExportSpec::sequenceFormat(j.value("spec").toMap()).isEmpty()
+            ? original.dir().filePath(original.completeBaseName()+QString("_copy%1.").arg(n)+original.suffix())
+            : original.filePath()+QString("_copy%1").arg(n);
         bool used=QFileInfo::exists(path);
         for(const auto &v:m_jobs)used=used||v.toMap().value("path").toString()==path;
         if(!used)break;

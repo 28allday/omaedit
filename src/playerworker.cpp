@@ -121,6 +121,10 @@ PlayerWorker::~PlayerWorker() {
     };
     if(m_exportProc && m_exportProc->state()!=QProcess::NotRunning)signalExportGroup(m_exportProc.get(),SIGKILL);
     stopProcess(m_exportProc.get());
+    // The export's own encoder thread is stopped and joined now, while the
+    // nested timelines it reads and the lock on its working folder are still
+    // there (members go in reverse order: those would go first).
+    m_exportSink.reset();
     if(m_render)stopProcess(m_render->pre.get());
     delete m_backgroundRender; // join its decoder before the live graph is destroyed
     m_backgroundRender=nullptr;

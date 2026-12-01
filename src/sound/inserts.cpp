@@ -53,7 +53,7 @@ private:
         m_rate = rate;
         const double A = std::pow(10., m_gain / 40);
         const double w0 = 2 * M_PI * m_frequency / rate;
-        m_bypass = w0 > M_PI || w0 <= 0. || m_q <= 0.;
+        m_bypass = w0 >= M_PI || w0 <= 0. || m_q <= 0.; // at half the rate the poles sit on the unit circle
         if (m_bypass) return;
         const double alpha = std::sin(w0) / (2 * m_q);
         double beta;
@@ -181,6 +181,11 @@ public:
         m_size = int(rate * (m_attack / 1000.) * channels);
         m_size -= m_size % channels;
         if (m_size <= 0) m_size = channels;
+        // The pending peaks' queue: one a frame of look-ahead, the one in
+        // hand and the end mark. (Counted in samples, as the buffer is, it had
+        // no room for the end mark on one channel: the mark overwrote the
+        // peak in hand and the gain fell to silence.)
+        m_queue = m_size / channels + 2;
         m_pos = 0;
         m_att = 1.;
         m_delta = 0.;
@@ -214,11 +219,12 @@ public:
                 } else {
                     int k = m_nextIter;
                     for (; k < m_nextIter + m_nextLen; ++k) {
-                        const int j = k % m_size;
+                        const int j = k % m_queue;
                         double ppeak = 0;
                         if (m_nextPos[size_t(j)] >= 0)
                             for (int c = 0; c < channels; ++c) ppeak = std::max(ppeak, std::fabs(m_buffer[size_t(m_nextPos[size_t(j)] + c)]));
                         const int ahead = ((m_size - m_nextPos[size_t(j)] + m_pos) % m_size) / channels; // whole frames
+                        if (ppeak <= 0 || ahead <= 0) continue; // nothing to ramp towards
                         const double pdelta = (limit / peak - limit / ppeak) / ahead;
                         if (pdelta < m_nextDelta[size_t(j)]) {
                             m_nextDelta[size_t(j)] = pdelta;
@@ -228,9 +234,9 @@ public:
                     }
                     if (found) {
                         m_nextLen = k - m_nextIter + 1;
-                        m_nextPos[size_t((m_nextIter + m_nextLen) % m_size)] = m_pos;
-                        m_nextDelta[size_t((m_nextIter + m_nextLen) % m_size)] = rdelta;
-                        m_nextPos[size_t((m_nextIter + m_nextLen + 1) % m_size)] = -1;
+                        m_nextPos[size_t((m_nextIter + m_nextLen) % m_queue)] = m_pos;
+                        m_nextDelta[size_t((m_nextIter + m_nextLen) % m_queue)] = rdelta;
+                        m_nextPos[size_t((m_nextIter + m_nextLen + 1) % m_queue)] = -1;
                         m_nextLen++;
                     }
                 }
@@ -246,7 +252,7 @@ public:
                 m_att = limit / peak;
                 m_nextLen -= 1;
                 m_nextPos[size_t(m_nextIter)] = -1;
-                m_nextIter = (m_nextIter + 1) % m_size;
+                m_nextIter = (m_nextIter + 1) % m_queue;
             }
             if (m_att > 1.) {
                 m_att = 1.;
@@ -268,7 +274,7 @@ public:
 
 private:
     double m_limit, m_attack, m_release;
-    int m_channels = 0, m_rate = 0, m_size = 0, m_pos = 0, m_nextIter = 0, m_nextLen = 0;
+    int m_channels = 0, m_rate = 0, m_size = 0, m_queue = 3, m_pos = 0, m_nextIter = 0, m_nextLen = 0;
     double m_att = 1, m_delta = 0;
     std::vector<double> m_buffer, m_nextDelta;
     std::vector<int> m_nextPos;
@@ -684,7 +690,7 @@ std::vector<std::unique_ptr<Insert>> presetInserts(const QString &preset) {
     else if (preset == "treble-boost") out.push_back(std::make_unique<Biquad>(Biquad::Kind::Treble, 3000, 0.5, 6));
     else if (preset == "treble-reduce") out.push_back(std::make_unique<Biquad>(Biquad::Kind::Treble, 3000, 0.5, -6));
     else if (preset == "voice") {
-        out.push_back(std::make_unique<Biquad>(Biquad::Kind::Equalizer, 2500, 1000, 4));
+        out.push_back(std::make_unique<Biquad>(Biquad::Kind::Equalizer, 2500, 2.5, 4) /* about 1 kHz wide */);
         out.push_back(std::make_unique<Biquad>(Biquad::Kind::Bass, 100, 0.5, -2));
     } else if (preset == "hum") {
         out.push_back(std::make_unique<Biquad>(Biquad::Kind::Equalizer, 50, 20, -24));

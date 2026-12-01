@@ -151,7 +151,9 @@ bool MotionAnalysis::add(const AVFrame *picture, QString *error) {
 bool MotionAnalysis::finish(QString *error) {
     auto &s = *d;
     if (!s.file) return false;
-    const bool ok = std::fflush(s.file) == 0 && std::fclose(s.file) == 0;
+    const bool flushed = std::fflush(s.file) == 0;
+    const bool closed = std::fclose(s.file) == 0; // closed whatever the flush said
+    const bool ok = flushed && closed;
     s.file = nullptr;
     if (!ok && error) *error = QCoreApplication::translate("Stabilise", "The stabilisation analysis file cannot be written.");
     return ok;

@@ -817,9 +817,11 @@ struct Decoder::State {
             }
             if (code == AVERROR_INVALIDDATA) {
                 // A picture the codec could not make of damaged data: left
-                // out, and the one before it stands for it.
+                // out, and the one before it stands for it. The codec may
+                // hold more (frame threads, or the drain at the end): ask it
+                // again before reading on.
                 ++damagedCount;
-                code = AVERROR(EAGAIN);
+                continue;
             }
             if (code != AVERROR(EAGAIN))
                 return failed(message(code), false);

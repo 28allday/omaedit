@@ -541,7 +541,7 @@ bool applyEqPreset(edit::Profile &profile, edit::Producer *cut,
         return attach("avfilter.treble", {{"av.g", -6.0}});
     if (preset == QStringLiteral("voice")) // presence lift + mud cut
         return attach("avfilter.equalizer",
-                      {{"av.f", 2500.0}, {"av.w", 1000.0}, {"av.g", 4.0}})
+                      {{"av.f", 2500.0}, {"av.w", 2.5}, {"av.g", 4.0}} /* width is a Q: about 1 kHz wide */)
                && attach("avfilter.bass", {{"av.g", -2.0}});
     if (preset == QStringLiteral("hum")) // mains hum notch
         return attach("avfilter.equalizer",

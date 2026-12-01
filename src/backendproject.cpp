@@ -194,7 +194,8 @@ void Backend::libraryRowsMoved(int at, int count) {
 
 void Backend::onImported(bool ok, const QString &path, const QVariantMap &meta,
                          const QImage &thumbnail) {
-    setBusy(false);
+    // A project's clips are probed side by side: busy until the last is in.
+    setBusy(m_restorePending.size() > (m_restorePending.contains(path) ? 1 : 0));
 
     if (!ok) {
         if (m_appendAfterImport == path)

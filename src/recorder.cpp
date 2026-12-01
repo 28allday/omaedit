@@ -140,7 +140,7 @@ QList<float> Recorder::peaksOf(const QByteArray &s16, int channels) {
     for (int c = 0; c < channels; ++c) {
         double peak = 0.0;
         for (int i = 0; i < frames; ++i)
-            peak = qMax(peak, qAbs(samples[i * channels + c]) / 32768.0);
+            peak = qMax(peak, qAbs(int(samples[i * channels + c])) / 32768.0);
         out.append(peak > 0.0 ? float(qMax(-100.0, 20.0 * std::log10(peak))) : -100.0f);
     }
     return out;
@@ -186,6 +186,7 @@ QString Recorder::start(const QString &dir, const QString &prefix) {
     m_file.setFileName(path);
     if (!m_file.open(QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered)) {
         setError(QStringLiteral("Cannot write %1.").arg(path));
+        if (!m_monitoring) closeSource(); // the input was opened for this take alone
         return QString();
     }
     m_bytes = 0;

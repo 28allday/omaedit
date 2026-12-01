@@ -225,6 +225,7 @@ void ThumbnailDiskCache::reopen(){
     s.alive.reset();s.directory.clear();
     s.session=QUuid::createUuid().toByteArray();s.sizes.clear();s.revisions.clear();s.order.clear();s.positions.clear();s.used=0;s.initialized=false;
     lock.unlock();
-    // The kept folder is counted again, as a new run would count it.
-    auto &k=keptStore();QMutexLocker keptLock(&k.mutex);k.counted=false;k.used=0;k.entries=0;k.writes=0;
+    // The kept folder is found again (under a new cache folder, if that moved)
+    // and counted again, as a new run would.
+    auto &k=keptStore();QMutexLocker keptLock(&k.mutex);k.directory.clear();k.counted=false;k.used=0;k.entries=0;k.writes=0;
 }

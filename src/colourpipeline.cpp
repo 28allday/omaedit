@@ -211,11 +211,13 @@ std::shared_ptr<const engine::ColourProgram> programFor(const QString &key,
   try {
     auto &s=state();
     OCIO::ConstProcessorRcPtr transform;
+    quint64 generation=0; // the LUTs it was made from (read under the lock)
     {
       QMutexLocker locker(&s.mutex);
       if(!s.error.isEmpty())throw std::runtime_error(s.error.toStdString());
       if(const auto it=s.programs.constFind(key);it!=s.programs.constEnd())return *it;
       transform=make(s);
+      generation=s.lutGeneration;
     }
     // The same accuracy on both: no fast log/exp/pow.
     const auto flags=static_cast<OCIO::OptimizationFlags>(OCIO::OPTIMIZATION_DEFAULT & ~OCIO::OPTIMIZATION_FAST_LOG_EXP_POW);
@@ -228,7 +230,7 @@ std::shared_ptr<const engine::ColourProgram> programFor(const QString &key,
     description->setDescriptorSetIndex(1,1);  // set 0 holds the engine's pictures
     gpu->extractGpuShaderInfo(description);
     auto program=std::make_shared<engine::ColourProgram>();
-    program->id=std::string(configId)+':'+std::to_string(s.lutGeneration)+':'+gpu->getCacheID();
+    program->id=std::string(configId)+':'+std::to_string(generation)+':'+gpu->getCacheID();
     program->shader=description->getShaderText();
     program->function="ocioTransform";
     for(unsigned i=0;i<description->getNumTextures();++i) {
@@ -273,6 +275,8 @@ std::shared_ptr<const engine::ColourProgram> programFor(const QString &key,
       cpu->apply(image);
     };
     QMutexLocker locker(&s.mutex);
+    // LUTs rescanned meanwhile: this one is used once, never kept.
+    if(s.lutGeneration!=generation)return program;
     if(s.programs.size()>=256)s.programs.clear();
     s.programs.insert(key,program);
     return program;

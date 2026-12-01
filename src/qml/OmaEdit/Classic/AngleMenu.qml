@@ -13,8 +13,13 @@ AppMenu {
     property int index: -1
     readonly property bool isMulticam: entry !== null && entry !== undefined
                                        && entry.mcam !== undefined && entry.mcam !== ""
-    readonly property var angles: isMulticam ? JSON.parse(entry.mcam).angles : []
-    title: isMulticam ? qsTr("Switch Angle (") + JSON.parse(entry.mcam).name + ")" : qsTr("Switch Angle")
+    // (A damaged project's multicam text gives an empty menu, not an error.)
+    readonly property var camera: {
+        if (!isMulticam) return null
+        try { return JSON.parse(entry.mcam) } catch (e) { return null }
+    }
+    readonly property var angles: camera && camera.angles ? camera.angles : []
+    title: camera && camera.name !== undefined ? qsTr("Switch Angle (") + camera.name + ")" : qsTr("Switch Angle")
     enabled: isMulticam
     Instantiator {
         model: angleMenu.angles.length

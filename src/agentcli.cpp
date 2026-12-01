@@ -1555,9 +1555,11 @@ private:
             if (!ok)
               refusal = m_backend->status();
           });
+      // Gone however this ends (a settle that times out throws, and a
+      // serving session carries on past it).
+      const auto unlink = qScopeGuard([&] { QObject::disconnect(connection); });
       m_backend->saveProgramFrame(path);
       settle(true);
-      QObject::disconnect(connection);
       if (!QFileInfo(path).isFile())
         fail("write_failed", refusal.isEmpty() ? QStringLiteral("No frame image was written.")
                                                : refusal);

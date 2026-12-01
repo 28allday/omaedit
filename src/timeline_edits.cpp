@@ -201,7 +201,10 @@ bool Timeline::removeRangePlain(int start, int end) {
             // Sync-lock: track clips downstream of the range slide left
             // with it; ones starting inside it hold their position — a
             // storyline edit never deletes a track clip.
-            if (clipStart > end && !moveEntryStart(map, clipStart - span, *m_profile))
+            // Only tracks a ripple may move (unlocked and auto-selected), as
+            // without a dissolve.
+            const Track &lane = m_tracks[size_t(map.value(ClipKey::lane).toInt())];
+            if (clipStart > end && !lane.locked && lane.autoSelect && !moveEntryStart(map, clipStart - span, *m_profile))
                 return false;
             result.append(map);
             continue;
@@ -380,7 +383,10 @@ bool Timeline::joinOn(int track, int index) {
         || !qFuzzyCompare(a.value(ClipKey::speed, 1.0).toDouble(),
                           b.value(ClipKey::speed, 1.0).toDouble())
         || a.value(ClipKey::audioOnly) != b.value(ClipKey::audioOnly)
-        || a.value(ClipKey::videoOnly) != b.value(ClipKey::videoOnly))
+        || a.value(ClipKey::videoOnly) != b.value(ClipKey::videoOnly)
+        // A speed ramp or a held frame on one side only would be lost.
+        || a.value(ClipKey::retime) != b.value(ClipKey::retime)
+        || a.value(ClipKey::freeze) != b.value(ClipKey::freeze))
         return false;
     const int aEnd = a.value(ClipKey::start).toInt()
                      + a.value(ClipKey::frames).toInt();

@@ -159,9 +159,20 @@ QVariantList Volumes::scanDrives() {
     // One row per device: btrfs subvolumes (/home, /var/log, …) mount the
     // same disk several times, and the shortest mount point is the one an
     // editor recognises.
+    // (System mounts are left out first, so a disk mounted at a short system
+    // path and at a longer one of the editor's is still listed, at the latter.)
+    const auto systemMount = [&](const QStorageInfo &volume) {
+        const QString fs = QString::fromLatin1(volume.fileSystemType());
+        const QString root = volume.rootPath();
+        return virtualFs.contains(fs) || root.startsWith(QStringLiteral("/proc"))
+            || root.startsWith(QStringLiteral("/sys")) || root.startsWith(QStringLiteral("/dev"))
+            || root.startsWith(QStringLiteral("/boot")) || root.startsWith(QStringLiteral("/snap"))
+            || root.startsWith(QStringLiteral("/var/"))
+            || (root.startsWith(QStringLiteral("/run")) && !root.startsWith(QStringLiteral("/run/media")));
+    };
     QHash<QByteArray, QString> shortestByDevice;
     for (const QStorageInfo &volume : QStorageInfo::mountedVolumes()) {
-        if (!volume.isValid() || !volume.isReady() || volume.bytesTotal() <= 0)
+        if (!volume.isValid() || !volume.isReady() || volume.bytesTotal() <= 0 || systemMount(volume))
             continue;
         const QByteArray device = volume.device();
         if (device.isEmpty())
@@ -177,12 +188,7 @@ QVariantList Volumes::scanDrives() {
             continue;
         const QString fs = QString::fromLatin1(volume.fileSystemType());
         const QString root = volume.rootPath();
-        if (virtualFs.contains(fs) || root.startsWith(QStringLiteral("/proc"))
-            || root.startsWith(QStringLiteral("/sys")) || root.startsWith(QStringLiteral("/dev"))
-            || root.startsWith(QStringLiteral("/boot")) || root.startsWith(QStringLiteral("/snap"))
-            || root.startsWith(QStringLiteral("/var/")))
-            continue;
-        if (root.startsWith(QStringLiteral("/run")) && !root.startsWith(QStringLiteral("/run/media")))
+        if (systemMount(volume))
             continue;
         QString name = volume.name();
         if (name.isEmpty())

@@ -105,7 +105,8 @@ inline void correct(const float *t, float rgb[3]) {
         v *= t[node::Exposure];
         v = (v - std::max(0.f, black)) / std::max(0.01f, 1.f - std::max(0.f, white) - std::max(0.f, black));
         v = v * (1.f + std::min(0.f, white) - std::max(0.f, -black)) + std::max(0.f, -black);
-        rgb[c] = curveAt(t, node::Master, curveAt(t, node::Red + c, v, v), v);
+        const float ch = curveAt(t, node::Red + c, v, v);
+        rgb[c] = curveAt(t, node::Master, ch, ch); // no master curve: the channel's own
     }
     const int flags = int(t[node::Flags]);
     const float lum = luminance(rgb);
