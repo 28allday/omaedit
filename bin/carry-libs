@@ -8,6 +8,8 @@ export LC_ALL=C
 # /usr/lib/omaedit/lib (carried.pri has the program look there first), with
 # their licences and what they are. Run after bin/build, for the package.
 #
+# JPEG XL is here for the carried OpenCV, which reads pictures with it.
+#
 # Not here, and still the system's: Qt, the Vulkan loader, lz4 and the other
 # libraries whose names have not changed in years, and SPIRV-Tools (a library
 # with no version in its name), which the graphics drivers load into the same
@@ -16,7 +18,7 @@ export LC_ALL=C
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 BIN="$ROOT/build/omaedit"
 OUT="$ROOT/build/carried"
-PACKAGES="opencv opencolorio openexr imath opentimelineio yaml-cpp pystring minizip-ng openjph rubberband vid.stab"
+PACKAGES="opencv opencolorio openexr imath opentimelineio yaml-cpp pystring minizip-ng openjph rubberband vid.stab libjxl"
 [ -x "$BIN" ] || { echo "No $BIN: run bin/build first" >&2; exit 1; }
 
 carried() { case " $PACKAGES " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -53,6 +55,38 @@ for file in "$OUT"/lib/*; do
     fi
   done
 done
+
+# Whatever else the program, the carried libraries and the carried FFmpeg ask
+# the system for is named in the PKGBUILD's depends, by library name where Arch
+# offers one (makepkg adds the version linked) and by package otherwise. So
+# pacman refuses the package on a system that lacks one of them, and names it,
+# where the program would only fail to start. glibc is added by the PKGBUILD
+# with the version these files ask for.
+FFMPEG="$ROOT/build/ffmpeg/usr/lib/omaedit/ffmpeg/lib"
+DEPENDS=" $(bash -c '. "$1"; printf "%s " "${depends[@]}"' sh "$ROOT/pkgbuild/PKGBUILD") "
+unnamed=""
+for file in "$BIN" "$OUT"/lib/* "$FFMPEG"/lib*.so.*; do
+  [ -f "$file" ] || continue
+  for name in $(needed "$file"); do
+    [ -e "$OUT/lib/$name" ] && continue
+    [ -e "$FFMPEG/$name" ] && continue
+    case " $unnamed " in *" $name "*) continue ;; esac
+    [ -e "/usr/lib/$name" ] || { echo "$(basename "$file") uses $name, which is not in /usr/lib" >&2; exit 1; }
+    package=$(pacman -Qqo "/usr/lib/$name")
+    [ "$package" = glibc ] && continue
+    soname="${name%%.so*}.so"
+    case "$DEPENDS" in *" $soname "*) continue ;; esac
+    # A package may be named with a version (qt6-base>=6.12).
+    case "$DEPENDS" in *" $package "*|*" $package>"*|*" $package="*) continue ;; esac
+    if pacman -Qi "$package" | sed -n 's/^Provides *: //p' | tr ' ' '\n' | grep -q "^$soname="; then
+      echo "$(basename "$file") uses $name: add '$soname' to depends in pkgbuild/PKGBUILD" >&2
+    else
+      echo "$(basename "$file") uses $name: add '$package' to depends in pkgbuild/PKGBUILD" >&2
+    fi
+    unnamed="$unnamed $name"
+  done
+done
+[ -z "$unnamed" ] || exit 1
 
 # Their licences: every licence file the package installs, wherever it put them
 # (OpenCV's are in a folder named opencv5, with those of the code built into it:

@@ -1,7 +1,7 @@
 # Maintainer: 28allday
 
 pkgname=omaedit
-pkgver=0.2.8
+pkgver=0.2.9
 pkgrel=1
 pkgdesc='Video editor with media, edit, colour, audio and delivery workspaces'
 arch=('x86_64' 'aarch64')
@@ -25,8 +25,9 @@ options=('!debug' '!lto')
 # The libraries whose file names change when Arch updates them travel in the
 # package: x264, x265, SVT-AV1, libvpx and dav1d beside the carried FFmpeg
 # (bin/build-ffmpeg), OpenCV, OpenColorIO, OpenEXR, Imath, OpenTimelineIO,
-# yaml-cpp, pystring, minizip-ng, OpenJPH, Rubber Band and vid.stab beside the
-# program (bin/carry-libs). Their packages stay named here for what those
+# yaml-cpp, pystring, minizip-ng, OpenJPH, Rubber Band, vid.stab and JPEG XL
+# (which the carried OpenCV reads pictures with) beside the program
+# (bin/carry-libs). Their packages stay named here for what those
 # copies link in turn (TBB, LAPACK, FFTW and the like).
 # What is linked from the system is named by soname where Arch offers one:
 # makepkg versions it from what was linked, and pacman objects to an update
@@ -65,6 +66,12 @@ depends=('ffmpeg>=2:9.0' 'glslang' 'spirv-tools' 'hicolor-icon-theme' 'liblz4.so
          # The carried FFmpeg links these.
          'libbz2.so' 'libdrm' 'liblzma.so' 'libmp3lame.so' 'libopus.so' 'libsnappy.so' 'libva.so' 'libva-drm.so'
          'libvorbis.so' 'libvorbisenc.so' 'libz.so'
+         # The carried libraries link these in turn (bin/carry-libs refuses a
+         # package whose files ask the system for a library not named here).
+         'libcrypto.so' 'libdeflate.so' 'libexpat.so' 'libfftw3.so' 'libgcc_s.so' 'libGL.so' 'libgomp.so'
+         'libharfbuzz.so' 'libharfbuzz-raster.so' 'libjpeg.so' 'libpng16.so' 'libsamplerate.so' 'libstdc++.so'
+         'libtiff.so' 'libwebp.so' 'libwebpdemux.so' 'libwebpmux.so' 'libz-ng.so' 'libzstd.so'
+         'libbrotlidec.so' 'libbrotlienc.so' 'highway' 'cblas' 'lapack' 'openjpeg2' 'onetbb'
          # The interface's typeface, and one to fall back on.
          'ttf-jetbrains-mono-nerd' 'noto-fonts')
 optdepends=('xdg-desktop-portal: desktop settings integration'
@@ -74,7 +81,7 @@ optdepends=('xdg-desktop-portal: desktop settings integration'
 # engine's shaders into the program and is linked into it.
 makedepends=('cmake' 'gcc' 'make' 'qt6-base' 'qt6-declarative' 'qt6-tools' 'git' 'nasm' 'ffnvcodec-headers' 'amf-headers' 'glslang' 'vulkan-headers'
              # Travel beside the carried FFmpeg (bin/build-ffmpeg) and the program (bin/carry-libs).
-             'x264' 'x265' 'svt-av1' 'libvpx' 'dav1d' 'imath' 'yaml-cpp' 'pystring' 'minizip-ng' 'openjph'
+             'x264' 'x265' 'svt-av1' 'libvpx' 'dav1d' 'imath' 'yaml-cpp' 'pystring' 'minizip-ng' 'openjph' 'libjxl'
              # The carried FFmpeg is built against these.
              'lame' 'libvorbis' 'opus' 'snappy' 'libva' 'libdrm')
 # FFmpeg (8.0 and later) decodes APV but cannot encode it; APV exports use
@@ -148,4 +155,11 @@ package() {
   # Ship the skill with the package; the user registers it with omaedit skill --link.
   /usr/bin/install -Dm644 skills/omaedit/SKILL.md \
     "$pkgdir/usr/share/omaedit/skills/omaedit/SKILL.md"
+  # The C library must be at least the one these files were linked against: the
+  # newest version any of them asks it for.
+  local glibc
+  glibc=$(find "$pkgdir/usr/bin" "$pkgdir/usr/lib" -type f -exec objdump -T {} + 2>/dev/null \
+    | grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -1)
+  [ -n "$glibc" ] || { echo "No glibc version found in the package's files" >&2; return 1; }
+  depends+=("glibc>=${glibc#GLIBC_}")
 }

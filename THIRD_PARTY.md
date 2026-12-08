@@ -47,6 +47,7 @@ update of the system's own copies cannot stop OmaEdit starting:
 | OpenJPH | BSD-2-Clause |
 | Rubber Band | GPL-2.0-or-later |
 | vid.stab | GPL-2.0-or-later |
+| JPEG XL (libjxl) | BSD-3-Clause |
 
 OpenCV, as Arch Linux builds it, has code from other projects inside it, each
 under its own licence. In the OpenCV libraries OmaEdit carries these are Intel's
