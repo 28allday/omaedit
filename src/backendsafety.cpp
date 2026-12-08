@@ -131,7 +131,7 @@ void Backend::startClean() {
     const QDir folder(ProjectSafety::root() + "/recovery");
     for (const QFileInfo &file : folder.entryInfoList(QDir::Files)) {
         const QString path = file.absoluteFilePath();
-        if (path.startsWith(m_recoveryPath))
+        if (!m_recoveryPath.isEmpty() && path.startsWith(m_recoveryPath))
             continue;
         if (path.endsWith(QLatin1String(".lock"))) {
             const QString copy = path.chopped(5);
@@ -139,10 +139,8 @@ void Backend::startClean() {
                 continue;
             QLockFile lease(path);
             lease.setStaleLockTime(0);
-            if (lease.tryLock(0)) {
+            if (lease.tryLock(0))
                 lease.unlock();
-                QFile::remove(path);
-            }
         } else if (path.endsWith(QLatin1String(".discard"))) {
             const QString copy = path.chopped(8);
             QLockFile lease(copy + ".lock");
@@ -152,7 +150,6 @@ void Backend::startClean() {
             QFile::remove(copy);
             QFile::remove(path);
             lease.unlock();
-            QFile::remove(copy + ".lock");
         }
     }
     // Settings of features gone, and the page the last window ended on (each

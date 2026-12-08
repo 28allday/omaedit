@@ -586,6 +586,8 @@ public:
     int clipIndexAt(int track, int position) const;
     // Flat connected index → (track, index-on-track); false when absent.
     bool connectedAddress(int connectedIndex, int *track, int *index) const;
+    // Exact (track, index-on-track) placed by the last connectAt / connectTitleAt.
+    bool lastConnectedAddress(int *track, int *index) const;
 
     // ── Edit operations at any address (A2) ─────────────────────────────
     // Track 0 delegates to the V1 ripple-playlist ops; tracks >= 1 work on
@@ -1203,9 +1205,10 @@ private:
     bool restoreAudioTracks(const QMap<int,QVariantList> &changes, QString *error);
     bool setAudioEntry(int track, int index, const QVariantMap &changes);
     // Scoped to structural edits, never project loading or profile changes.
-    struct RebuildMedia;
-    RebuildMedia *m_rebuildMedia = nullptr;
+    bool m_keepProfileOnRestore = false;
     bool m_rebuildProfileValid = false; // settings still match the live producers
+    int m_lastConnectedTrack = -1;
+    int m_lastConnectedIndex = -1;
     void resetForRestore();
     void linkDetached(int track, int index, const QString &existing);
     // The audio clip a detach just placed: by path and start, still
@@ -1315,6 +1318,9 @@ private:
         // Per track: its playlist, and its sample-precise cuts (kept, so a
         // change in place makes the track's own list a different one).
         std::vector<std::pair<const edit::Playlist *, QVariantList>> tracks;
+        // Stabilised clips' analysis files and whether each existed when built;
+        // checked on cache hit so the cache stays valid while files match disk.
+        std::vector<std::pair<QString, bool>> stabFiles;
         QVariantList clips;    // clipEntries()
         bool hasEntries = false;
         QVariantList entries;  // entries(): clips with the silent-source flag

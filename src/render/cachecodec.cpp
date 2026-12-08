@@ -1,4 +1,5 @@
 #include "cachecodec.h"
+#include "engine.h"
 #include "parallel.h"
 
 #include <QCoreApplication>
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <mutex>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -39,7 +41,10 @@ QString averror(int code) {
 AVBufferRef *openDevice(AVHWDeviceType type, const QString &device, QString *error) {
     AVBufferRef *made = nullptr;
     const QByteArray name = device.toUtf8();
-    const int code = av_hwdevice_ctx_create(&made, type, name.isEmpty() ? nullptr : name.constData(), nullptr, 0);
+    const int code = [&] {
+        std::scoped_lock lock(engine::loaderMutex());
+        return av_hwdevice_ctx_create(&made, type, name.isEmpty() ? nullptr : name.constData(), nullptr, 0);
+    }();
     if (code < 0) {
         *error = QStringLiteral("The %1 device would not open: %2").arg(QString::fromUtf8(av_hwdevice_get_type_name(type)), averror(code));
         return nullptr;
@@ -240,6 +245,7 @@ struct Writer::State {
         av_frame_free(&picture);
         av_frame_free(&uploaded);
         av_packet_free(&packet);
+        std::scoped_lock lock(engine::loaderMutex());
         avcodec_free_context(&codec);
         av_buffer_unref(&frames);
         av_buffer_unref(&device);
@@ -317,7 +323,13 @@ bool Writer::open(const Choice &choice, int width, int height, Packet packet, QS
             fc->height = height;
             fc->initial_pool_size = 4;
         }
-        if (!fc || av_hwframe_ctx_init(frames) < 0) { av_buffer_unref(&frames); av_buffer_unref(&device); layout = AV_PIX_FMT_NONE; continue; }
+        if (!fc || av_hwframe_ctx_init(frames) < 0) {
+            std::scoped_lock lock(engine::loaderMutex());
+            av_buffer_unref(&frames);
+            av_buffer_unref(&device);
+            layout = AV_PIX_FMT_NONE;
+            continue;
+        }
         s.device = device;
         s.frames = frames;
         c->pix_fmt = config->pix_fmt;
@@ -401,6 +413,7 @@ struct Reader::State {
         av_frame_free(&decoded);
         av_frame_free(&downloaded);
         av_packet_free(&packet);
+        std::scoped_lock lock(engine::loaderMutex());
         avcodec_free_context(&codec);
     }
 };
@@ -456,7 +469,11 @@ bool Reader::decode(const QByteArray &packet, Planes &picture, QString *error) {
     std::memcpy(s.packet->data, packet.constData(), size_t(packet.size()));
     s.packet->flags |= AV_PKT_FLAG_KEY;
     int code = avcodec_send_packet(s.codec, s.packet);
-    if (code < 0) { *error = QStringLiteral("The cache decoder refused a picture: ") + averror(code); return false; }
+    if (code < 0) {
+        avcodec_flush_buffers(s.codec);
+        *error = QStringLiteral("The cache decoder refused a picture: ") + averror(code);
+        return false;
+    }
     code = avcodec_receive_frame(s.codec, s.decoded);
     if (code == AVERROR(EAGAIN)) {
         // A decoder that holds pictures back: drained, then made ready again.
@@ -464,12 +481,21 @@ bool Reader::decode(const QByteArray &packet, Planes &picture, QString *error) {
         code = avcodec_receive_frame(s.codec, s.decoded);
         avcodec_flush_buffers(s.codec);
     }
-    if (code < 0) { *error = QStringLiteral("The cache decoder failed: ") + averror(code); return false; }
+    if (code < 0) {
+        avcodec_flush_buffers(s.codec);
+        *error = QStringLiteral("The cache decoder failed: ") + averror(code);
+        return false;
+    }
     const AVFrame *result = s.decoded;
     if (s.decoded->hw_frames_ctx) {
         av_frame_unref(s.downloaded);
         code = av_hwframe_transfer_data(s.downloaded, s.decoded, 0);
-        if (code < 0) { av_frame_unref(s.decoded); *error = QStringLiteral("A cache picture could not be read back: ") + averror(code); return false; }
+        if (code < 0) {
+            av_frame_unref(s.decoded);
+            avcodec_flush_buffers(s.codec);
+            *error = QStringLiteral("A cache picture could not be read back: ") + averror(code);
+            return false;
+        }
         result = s.downloaded;
     }
     const bool ok = take(result, picture, error);

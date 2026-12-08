@@ -83,10 +83,12 @@ void fader(Samples &data, int ch, int rate, double fps, double pos, const QVaria
 }
 
 double fadeGain(const QString &shape, double x) {
+    if (x <= 0.) return 0.;
+    if (x >= 1.) return 1.;
     return shape == "equalPower" ? std::sin(x * M_PI / 2)
            : shape == "smooth"   ? x * x * (3 - 2 * x)
            : shape == "linear"   ? x
-                                 : gain(-60 + 60 * x);
+                                 : (gain(-60 + 60 * x) - 0.001) / 0.999;
 }
 
 }  // namespace sound

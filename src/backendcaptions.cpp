@@ -70,7 +70,7 @@ void Backend::transcriptionFinished(bool ok, int index, const QString &error) {
 void Backend::continueCaptionQueue(bool ok) {
     if (m_captionQueue.isEmpty()) return;
     m_captionTried.append(m_captionQueue.takeFirst());
-    if (!ok) { m_captionQueue.clear(); return; }
+    if (!ok) { m_captionQueue.clear(); m_regeneratingCaptions = false; return; }
     QTimer::singleShot(0, this, [this] {
         while (!m_captionQueue.isEmpty()) {
             for (int i = 0; i < m_library.size(); ++i)
@@ -757,6 +757,7 @@ bool Backend::generateCaptions() {
     m_captionQueue.clear();
     m_captionTried.clear();
     m_twoChannelTranscripts.clear();
+    m_regeneratingCaptions = false;
     return generateCaptionsNow(false);
 }
 
@@ -764,6 +765,12 @@ bool Backend::generateCaptionsNow(bool afterTranscribing) {
     if (!hasVideo() || m_exporting) return false;
     const double fps = m_fps > 0 ? m_fps : 25.;
     // Every clip whose sound is heard: storyline and connected, not titles.
+    QSet<int> silentTracks;
+    for (const QVariant &v : m_tracks) {
+        const QVariantMap t = v.toMap();
+        if (t.value(QStringLiteral("disabled")).toBool() || t.value(QStringLiteral("muted")).toBool())
+            silentTracks.insert(t.value(QStringLiteral("index")).toInt());
+    }
     QVariantList clips;
     for (const QVariant &v : m_timeline) clips.append(v);
     for (const QVariant &v : m_connected) clips.append(v);
@@ -779,8 +786,10 @@ bool Backend::generateCaptionsNow(bool afterTranscribing) {
     int retimed = 0;
     for (const QVariant &v : std::as_const(clips)) {
         const QVariantMap e = v.toMap();
+        const int track = e.value(ClipKey::track).toInt();
         if (e.value(ClipKey::gap).toBool() || !e.value(ClipKey::title).toString().isEmpty()
-            || e.value(ClipKey::caption).toBool() || e.value(ClipKey::videoOnly).toBool())
+            || e.value(ClipKey::caption).toBool() || e.value(ClipKey::videoOnly).toBool()
+            || e.value(ClipKey::disabled).toBool() || silentTracks.contains(track))
             continue;
         const QString link = e.value(ClipKey::link).toString();
         if (!link.isEmpty() && links.contains(link)) continue;
@@ -853,12 +862,34 @@ bool Backend::generateCaptionsNow(bool afterTranscribing) {
         m_regeneratingCaptions = false;
         return false;
     }
-    // Made again: every caption on the caption tracks goes, the new ones in
-    // their place, in the one undo step.
+    // Made again: replace captions on the unlabelled/primary caption track(s)
+    // without wiping secondary translated language tracks.
     QVariantList remove;
-    if (std::exchange(m_regeneratingCaptions, false))
-        for (int i = 0; i < m_connected.size(); ++i)
-            if (m_connected.at(i).toMap().value(ClipKey::caption).toBool()) remove.append(i);
+    if (std::exchange(m_regeneratingCaptions, false)) {
+        QSet<int> replaceTracks;
+        QList<int> allCaptionTracks;
+        for (const QVariant &v : m_tracks) {
+            const QVariantMap t = v.toMap();
+            const QVariantMap mix = t.value(QStringLiteral("mix")).toMap();
+            const bool isCaption = mix.value(QStringLiteral("editKind")) == QStringLiteral("caption")
+                || t.value(QStringLiteral("name")).toString() == QStringLiteral("Captions");
+            if (!isCaption) continue;
+            const int track = t.value(QStringLiteral("index")).toInt();
+            allCaptionTracks.append(track);
+            const QString code = mix.value(QStringLiteral("language")).toMap().value(QStringLiteral("code")).toString();
+            if (code.isEmpty() || code == QStringLiteral("und"))
+                replaceTracks.insert(track);
+        }
+        if (replaceTracks.isEmpty() && allCaptionTracks.size() == 1)
+            replaceTracks.insert(allCaptionTracks.first());
+        const bool allTracksFallback = replaceTracks.isEmpty() && allCaptionTracks.isEmpty();
+        for (int i = 0; i < m_connected.size(); ++i) {
+            const QVariantMap e = m_connected.at(i).toMap();
+            if (!e.value(ClipKey::caption).toBool()) continue;
+            if (allTracksFallback || replaceTracks.contains(e.value(ClipKey::track).toInt()))
+                remove.append(i);
+        }
+    }
     emit placeCaptionsRequested(cues, captionStyle(), remove, remove.isEmpty() ? tr("Generate captions") : tr("Regenerate captions"));
     setStatus(retimed ? tr("Generated %n caption(s); retimed clips were left out", nullptr, cues.size())
                       : tr("Generated %n caption(s)", nullptr, cues.size()));
@@ -866,20 +897,24 @@ bool Backend::generateCaptionsNow(bool afterTranscribing) {
 }
 
 QVariantList Backend::captionCues() const {
+    QSet<int> disabledTracks;
     int captionTrack = -1;
     for (const QVariant &v : m_tracks) {
         const QVariantMap t = v.toMap();
+        const int index = t.value(QStringLiteral("index")).toInt();
+        if (t.value(QStringLiteral("disabled")).toBool())
+            disabledTracks.insert(index);
         if (t.value(QStringLiteral("name")).toString() == QStringLiteral("Captions"))
-            captionTrack = t.value(QStringLiteral("index")).toInt();
+            captionTrack = index;
     }
     QVariantList cues;
     for (const QVariant &v : m_connected) {
         const QVariantMap e = v.toMap();
         const QString title = e.value(ClipKey::title).toString();
-        if (title.isEmpty())
+        const int track = e.value(ClipKey::track).toInt();
+        if (title.isEmpty() || e.value(ClipKey::disabled).toBool() || disabledTracks.contains(track))
             continue;
-        if (!e.value(ClipKey::caption).toBool()
-            && e.value(ClipKey::track).toInt() != captionTrack)
+        if (!e.value(ClipKey::caption).toBool() && track != captionTrack)
             continue;
         QVariantMap cue;
         cue.insert(QStringLiteral("start"), e.value(ClipKey::start).toInt());
@@ -909,16 +944,19 @@ QVariantList Backend::captionTrackCues() const {
     // The captions on each track: caption-tagged titles, and titles on a
     // track named "Captions" from before caption tracks were marked.
     QHash<int, QVariantList> byTrack;
-    QSet<int> named;
+    QSet<int> named, disabledTracks;
     for (const QVariant &v : m_tracks) {
         const QVariantMap t = v.toMap();
-        if (t.value(QStringLiteral("name")).toString() == QStringLiteral("Captions")) named.insert(t.value(QStringLiteral("index")).toInt());
+        const int index = t.value(QStringLiteral("index")).toInt();
+        if (t.value(QStringLiteral("disabled")).toBool()) disabledTracks.insert(index);
+        if (t.value(QStringLiteral("name")).toString() == QStringLiteral("Captions")) named.insert(index);
     }
     for (const QVariant &v : m_connected) {
         const QVariantMap e = v.toMap();
         const QString title = e.value(ClipKey::title).toString();
         const int track = e.value(ClipKey::track).toInt();
-        if (title.isEmpty() || (!e.value(ClipKey::caption).toBool() && !named.contains(track))) continue;
+        if (title.isEmpty() || e.value(ClipKey::disabled).toBool() || disabledTracks.contains(track)
+            || (!e.value(ClipKey::caption).toBool() && !named.contains(track))) continue;
         byTrack[track].append(QVariantMap{{"start", e.value(ClipKey::start).toInt()}, {"frames", e.value(ClipKey::frames).toInt()},
                                           {"text", title}});
     }
@@ -1042,6 +1080,7 @@ QStringList Backend::exportCaptionFiles(const QUrl &url, const QString &formatIn
         QSaveFile file(paths.at(i));
         if (!file.open(QIODevice::WriteOnly) || file.write(texts.at(i)) != texts.at(i).size() || !file.commit()) {
             setStatus(tr("Could not write %1").arg(QFileInfo(paths.at(i)).fileName()));
+            emit failed(m_status);
             return {};
         }
     }

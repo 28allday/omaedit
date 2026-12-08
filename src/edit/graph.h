@@ -106,6 +106,8 @@ public:
     int filter_count() const;
     // The filter at `index`, new (the caller deletes it), or null.
     Filter *filter(int index) const;
+    // Visit each attached filter in order without heap-allocating a wrapper.
+    void forEachFilter(const std::function<void(Filter &)> &fn) const;
     const void *get_service() const { return identity(); }
 };
 

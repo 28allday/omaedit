@@ -382,12 +382,7 @@ Rectangle {
                     onClicked: root.effectShelf = "bin:" + modelData.name
                     TapHandler {
                         acceptedButtons: Qt.RightButton
-                        onTapped: binMenu.popup()
-                    }
-                    ContextMenu {
-                        id: binMenu
-                        MenuAction { text: qsTr("Rename bin…"); iconName: "pencil"; onTriggered: binPrompt.openFor("rename", binChip.modelData.name, "") }
-                        MenuAction { text: qsTr("Delete bin “%1”").arg(binChip.modelData.name); iconName: "trash-2"; onTriggered: root.effectBinDeleted(binChip.modelData.name) }
+                        onTapped: { binMenu.binName = binChip.modelData.name; binMenu.popup() }
                     }
                 }
             }
@@ -419,10 +414,54 @@ Rectangle {
                              : qsTr("Nothing here contains “%1”.").arg(catalogueSearch.text)
         }
 
+        // Shared context menus for effect bins and catalogue tiles.
+        ContextMenu {
+            id: binMenu
+            property string binName: ""
+            MenuAction { text: qsTr("Rename bin…"); iconName: "pencil"; onTriggered: binPrompt.openFor("rename", binMenu.binName, "") }
+            MenuAction { text: qsTr("Delete bin “%1”").arg(binMenu.binName); iconName: "trash-2"; onTriggered: root.effectBinDeleted(binMenu.binName) }
+        }
+        ContextMenu {
+            id: tileMenu
+            property string effectKey: ""
+            MenuAction {
+                text: root.isFavorite(tileMenu.effectKey) ? qsTr("Remove from Favourites") : qsTr("Add to Favourites")
+                iconName: "star"
+                onTriggered: root.effectFavoriteToggled(tileMenu.effectKey)
+            }
+            MenuAction {
+                visible: root.shelfBin !== ""
+                height: visible ? implicitHeight : 0
+                text: qsTr("Remove from “%1”").arg(root.shelfBin)
+                iconName: "minus"
+                onTriggered: root.effectBinKeyRemoved(root.shelfBin, tileMenu.effectKey)
+            }
+            Instantiator {
+                model: root.effectBins
+                delegate: MenuAction {
+                    required property var modelData
+                    text: root.binHas(modelData.name, tileMenu.effectKey)
+                          ? qsTr("In “%1”").arg(modelData.name) : qsTr("Add to “%1”").arg(modelData.name)
+                    iconName: "folder"
+                    enabled: !root.binHas(modelData.name, tileMenu.effectKey)
+                    onTriggered: root.effectBinKeyAdded(modelData.name, tileMenu.effectKey)
+                }
+                onObjectAdded: function (index, object) { tileMenu.insertItem(2 + index, object) }
+                onObjectRemoved: function (index, object) { tileMenu.removeItem(object) }
+            }
+            MenuAction {
+                text: qsTr("New bin with this…")
+                iconName: "folder-plus"
+                onTriggered: binPrompt.openFor("new", "", tileMenu.effectKey)
+            }
+        }
+
         // The bin name prompt (new / rename).
         C.Popup {
             id: binPrompt
             objectName: "effectBinPrompt"
+            onVisibleChanged: Commands.popupVisibility(binPrompt, visible)
+            Component.onDestruction: Commands.popupVisibility(binPrompt, false)
             property string mode: "new"
             property string binName: ""
             property string withKey: ""
@@ -478,6 +517,9 @@ Rectangle {
                     font.pixelSize: Theme.fsControl
                     color: Theme.textPrimary
                     placeholderTextColor: Theme.textMuted
+                    leftPadding: Theme.s2; rightPadding: Theme.s2
+                    topPadding: Theme.s1; bottomPadding: Theme.s1
+                    topInset: 0; bottomInset: 0; leftInset: 0; rightInset: 0
                     background: Rectangle {
                         radius: Theme.rControl
                         color: Theme.controlBg
@@ -607,40 +649,7 @@ Rectangle {
                 TapHandler {
                     acceptedButtons: Qt.RightButton
                     enabled: tile.kind === "effect"
-                    onTapped: tileMenu.popup()
-                }
-                ContextMenu {
-                    id: tileMenu
-                    MenuAction {
-                        text: root.isFavorite(tile.modelData.key) ? qsTr("Remove from Favourites") : qsTr("Add to Favourites")
-                        iconName: "star"
-                        onTriggered: root.effectFavoriteToggled(tile.modelData.key)
-                    }
-                    MenuAction {
-                        visible: root.shelfBin !== ""
-                        height: visible ? implicitHeight : 0
-                        text: qsTr("Remove from “%1”").arg(root.shelfBin)
-                        iconName: "minus"
-                        onTriggered: root.effectBinKeyRemoved(root.shelfBin, tile.modelData.key)
-                    }
-                    Instantiator {
-                        model: root.effectBins
-                        delegate: MenuAction {
-                            required property var modelData
-                            text: root.binHas(modelData.name, tile.modelData.key)
-                                  ? qsTr("In “%1”").arg(modelData.name) : qsTr("Add to “%1”").arg(modelData.name)
-                            iconName: "folder"
-                            enabled: !root.binHas(modelData.name, tile.modelData.key)
-                            onTriggered: root.effectBinKeyAdded(modelData.name, tile.modelData.key)
-                        }
-                        onObjectAdded: function (index, object) { tileMenu.insertItem(2 + index, object) }
-                        onObjectRemoved: function (index, object) { tileMenu.removeItem(object) }
-                    }
-                    MenuAction {
-                        text: qsTr("New bin with this…")
-                        iconName: "folder-plus"
-                        onTriggered: binPrompt.openFor("new", "", tile.modelData.key)
-                    }
+                    onTapped: { tileMenu.effectKey = tile.modelData.key; tileMenu.popup() }
                 }
                 TapHandler {
                     acceptedButtons: Qt.LeftButton
@@ -749,78 +758,88 @@ Rectangle {
             anchors.rightMargin: Theme.s2
         }
 
-        Column {
+        Flickable {
             anchors.top: binsLabel.bottom
             anchors.topMargin: Theme.s2
             anchors.left: parent.left
             anchors.right: parent.right
-            spacing: 0
+            anchors.bottom: parent.bottom
+            contentWidth: width
+            contentHeight: binsColumn.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            C.ScrollBar.vertical: ScrollBar {}
+            Column {
+                id: binsColumn
+                width: parent.width
+                spacing: 0
 
-            Repeater {
-                model: root.bins
+                Repeater {
+                    model: root.bins
 
-                delegate: Rectangle {
-                    id: binRow
-                    required property int index
-                    required property var modelData
+                    delegate: Rectangle {
+                        id: binRow
+                        required property int index
+                        required property var modelData
 
-                    objectName: "mediaBinRow:" + index
-                    width: parent.width
-                    height: Theme.hRow + Theme.s1
-                    readonly property bool selected: index === root.currentBin
-                    color: selected || binDrop.containsDrag ? Theme.controlBg
-                         : binHover.hovered ? Theme.hovered(Theme.panelBg)
-                         : "transparent"
+                        objectName: "mediaBinRow:" + index
+                        width: binsColumn.width
+                        height: Theme.hRow + Theme.s1
+                        readonly property bool selected: index === root.currentBin
+                        color: selected || binDrop.containsDrag ? Theme.controlBg
+                             : binHover.hovered ? Theme.hovered(Theme.panelBg)
+                             : "transparent"
 
-                    HoverHandler { id: binHover }
-                    TapHandler { onTapped: root.binActivated(binRow.index) }
-                    // A smart bin holds what its rules find, so nothing is filed in it.
-                    DropArea {
-                        id: binDrop
-                        anchors.fill: parent
-                        enabled: binRow.modelData.smart !== true
-                        keys: ["omaedit/clip"]
-                        onDropped: function (drop) {
-                            if (drop.source.sequenceIndex >= 0)
-                                root.timelineFiled(drop.source.sequenceIndex, binRow.modelData.id)
-                            else
-                                root.clipFiled(drop.source.libraryIndex, binRow.modelData.id)
-                            drop.accept()
+                        HoverHandler { id: binHover }
+                        TapHandler { onTapped: root.binActivated(binRow.index) }
+                        // A smart bin holds what its rules find, so nothing is filed in it.
+                        DropArea {
+                            id: binDrop
+                            anchors.fill: parent
+                            enabled: binRow.modelData.smart !== true
+                            keys: ["omaedit/clip"]
+                            onDropped: function (drop) {
+                                if (drop.source.sequenceIndex >= 0)
+                                    root.timelineFiled(drop.source.sequenceIndex, binRow.modelData.id)
+                                else
+                                    root.clipFiled(drop.source.libraryIndex, binRow.modelData.id)
+                                drop.accept()
+                            }
                         }
-                    }
 
-                    Icon {
-                        id: binIcon
-                        name: "folder"
-                        size: 14
-                        color: parent.selected ? Theme.accent : Theme.textMuted
-                        anchors.left: parent.left
-                        anchors.leftMargin: Theme.s4
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
+                        Icon {
+                            id: binIcon
+                            name: "folder"
+                            size: 14
+                            color: parent.selected ? Theme.accent : Theme.textMuted
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.s4
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
 
-                    Text {
-                        anchors.left: binIcon.right
-                        anchors.leftMargin: Theme.s2
-                        anchors.right: count.left
-                        anchors.rightMargin: Theme.s2
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: binRow.modelData.name
-                        elide: Text.ElideRight
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fsLabel
-                        color: parent.selected ? Theme.textPrimary : Theme.textSecondary
-                    }
+                        Text {
+                            anchors.left: binIcon.right
+                            anchors.leftMargin: Theme.s2
+                            anchors.right: count.left
+                            anchors.rightMargin: Theme.s2
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: binRow.modelData.name
+                            elide: Text.ElideRight
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fsLabel
+                            color: parent.selected ? Theme.textPrimary : Theme.textSecondary
+                        }
 
-                    Text {
-                        id: count
-                        anchors.right: parent.right
-                        anchors.rightMargin: Theme.s2
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: binRow.modelData.count
-                        font.family: Theme.monoFamily
-                        font.pixelSize: Theme.fsLabel
-                        color: parent.selected ? Theme.accent : Theme.textMuted
+                        Text {
+                            id: count
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.s2
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: binRow.modelData.count
+                            font.family: Theme.monoFamily
+                            font.pixelSize: Theme.fsLabel
+                            color: parent.selected ? Theme.accent : Theme.textMuted
+                        }
                     }
                 }
             }
@@ -856,7 +875,7 @@ Rectangle {
             IconButton {
                 iconName: "download"
                 text: qsTr("Import media")
-                shortcut: "Ctrl+I"
+                commandId: "media.import"
                 onClicked: root.importRequested()
             }
             IconButton {
@@ -884,21 +903,28 @@ Rectangle {
         }
 
         Row {
+            id: activeBinHeader
             anchors.verticalCenter: gridTools.verticalCenter
             anchors.left: gridTools.right
+            anchors.right: parent.right
             anchors.leftMargin: Theme.s2
+            anchors.rightMargin: Theme.s2
             spacing: Theme.s1
             visible: root.bins.length > 0
+            clip: true
 
             Icon {
+                id: activeBinIcon
                 name: "chevron-down"
                 size: Theme.szIcon
                 color: Theme.textSecondary
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {
+                width: Math.max(0, activeBinHeader.width - activeBinIcon.width - activeBinHeader.spacing)
                 text: root.bins.length > root.currentBin && root.currentBin >= 0
                       ? root.bins[root.currentBin].name : ""
+                elide: Text.ElideRight
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fsLabel
                 color: Theme.textPrimary
@@ -1191,7 +1217,9 @@ Rectangle {
                 Row {
                     anchors.top: clipName.bottom
                     anchors.left: clipName.left
+                    anchors.right: clipName.right
                     spacing: Theme.s2
+                    clip: true
 
                     Text {
                         text: root.durationLabel(card.entry)
@@ -1213,7 +1241,9 @@ Rectangle {
                         color: Theme.danger
                     }
                     Text {
+                        width: Math.max(0, parent.width - x)
                         text: root.resLabel(card.entry)
+                        elide: Text.ElideRight
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fsLabel
                         color: Theme.textMuted

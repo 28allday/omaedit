@@ -19,13 +19,6 @@ static double timewarpRate(const edit::Profile &profile, double speed) {
     return den > 0 ? double(num) / double(den) : 0;
 }
 
-// A structural edit changes cuts, not their underlying media. Keep references
-// to ordinary file producers until the new playlists have taken fresh cuts of
-// them. The pool lasts only for this edit; it is not a persistent media cache.
-struct Timeline::RebuildMedia {
-    std::vector<std::unique_ptr<edit::Producer>> producers;
-};
-
 namespace {
 
 bool validRetimeEntries(const QVariantList &entries,int depth=0) {
@@ -448,14 +441,33 @@ int Timeline::closeGapOn(int track, int position, QString *error, int *from) {
     };
     // As far as every moving clip has empty room before it. V1 closes only
     // empty space ending right at the gap's end (shiftPrimaryFrom).
+    struct TaggedSpan { int track, start, end; bool moving; };
+    QList<TaggedSpan> ordered;
+    ordered.reserve(spans.size());
+    for (const Span &c : std::as_const(spans))
+        ordered.append({c.track, c.start, c.end, moves(c)});
+    std::sort(ordered.begin(), ordered.end(), [](const TaggedSpan &a, const TaggedSpan &b) {
+        if (a.track != b.track) return a.track < b.track;
+        if (a.start != b.start) return a.start < b.start;
+        // Moving spans precede stationary spans at equal start so only
+        // strictly earlier stationary spans (s.start < m.start) bound them.
+        return a.moving && !b.moving;
+    });
     int frames = gapEnd - gapStart;
-    for (const Span &m : std::as_const(spans)) {
-        if (!moves(m))
-            continue;
-        frames = qMin(frames, m.start);
-        for (const Span &s : std::as_const(spans))
-            if (s.track == m.track && !moves(s) && s.start < m.start)
-                frames = qMin(frames, m.track == 0 && track != 0 ? gapEnd - s.end : m.start - s.end);
+    int curTrack = -1;
+    int maxStaticEnd = -1;
+    for (const TaggedSpan &c : std::as_const(ordered)) {
+        if (c.track != curTrack) {
+            curTrack = c.track;
+            maxStaticEnd = -1;
+        }
+        if (c.moving) {
+            frames = qMin(frames, c.start);
+            if (maxStaticEnd >= 0)
+                frames = qMin(frames, c.track == 0 && track != 0 ? gapEnd - maxStaticEnd : c.start - maxStaticEnd);
+        } else {
+            maxStaticEnd = qMax(maxStaticEnd, c.end);
+        }
     }
     if (frames < 1)
         return refuse(QCoreApplication::translate("Timeline", "Clips on other tracks are in the way, so the gap can't close. "
@@ -590,45 +602,85 @@ QVariantMap Timeline::speedRampState(int track,int index) {
 
 bool Timeline::setSpeedRampOn(int track,int index,const QVariantMap &definition,QString *error,bool normal) {
     if(error)error->clear();
-    const auto prepared=speedRampState(track,index);
-    if(!prepared.value("valid").toBool()){if(error)*error=prepared.value("error").toString();return false;}
-    const auto entry=entryMapOn(track,index);
-    const double sourceRate=m_profile->fps()/interpretationFactor(m_mediaSources.value(entry.value(ClipKey::path).toString()).toMap());
-    const auto result=SpeedRampEdit::splice(entry,prepared.value("parent").toMap(),definition,normal,sourceRate);
-    if(!result.value("valid").toBool()){if(error)*error=result.value("error").toString();return false;}
-    const auto draft=SpeedRampEdit::inspect(definition);
-    if(normal) {
-        if(!entry.contains(ClipKey::retime) && !entry.contains(ClipKey::freeze) && qFuzzyCompare(entry.value(ClipKey::speed,1.).toDouble(),1.)
-            && entry.value(ClipKey::in)==result.value("in") && entry.value(ClipKey::out)==result.value("out"))return false;
-    } else if(entry.contains(ClipKey::retime) && !entry.contains(ClipKey::freeze) && prepared.value("definition").toMap()==draft.value("definition").toMap())return false;
-    const auto before=entries();auto clips=before;
-    const int at=snapshotIndexOn(clips,track,index,nullptr);if(at<0)return false;
-    const int oldEnd=entry.value(ClipKey::start).toInt()+entry.value(ClipKey::frames).toInt(),delta=result.value("delta").toInt();
-    const int primaryBefore=primaryFrameCount();const auto link=entry.value(ClipKey::link).toString();
-    auto retime=[&](QVariantMap old) {
-        const double ratio=result.value("ratio").toDouble();const int oldIn=old.value(ClipKey::in).toInt();
-        for(const auto &key:QStringList{"retime","in","out","frames","length"})old[key]=result.value(key);
-        if(result.contains("sourceOrigin"))old[ClipKey::sourceOrigin]=result.value("sourceOrigin");
-        if(normal)old.remove(ClipKey::retime);
-        old[ClipKey::speed]=1.;old.remove(ClipKey::freeze);
-        old[ClipKey::editKeys]=EditEngine::scaledKeys(old.value(ClipKey::editKeys).toMap(),ratio,result.value("frames").toInt());
-        if(old.contains(ClipKey::videoEffects))old[ClipKey::videoEffects]=EditEngine::scaledEffects(old.value(ClipKey::videoEffects).toList(),ratio);
-        old[ClipKey::opacityKf]=EditEngine::scaledCurve(old.value(ClipKey::opacityKf).toList(),ratio);
-        old[ClipKey::volumeKf]=EditEngine::scaledCurve(old.value(ClipKey::volumeKf).toList(),ratio);
-        auto markers=old.value(ClipKey::markers).toList();for(auto &v:markers){auto m=v.toMap();m["frame"]=result.value("in").toInt()+qRound((m.value("frame").toInt()-oldIn)*ratio);v=m;}old[ClipKey::markers]=markers;
-        for(const auto &key:QStringList{"fadeIn","fadeOut"})if(old.contains(key))old[key]=qMin(result.value("frames").toInt(),qRound(old.value(key).toInt()*ratio));
-        return old;
-    };
-    clips[at]=retime(entry);
-    if(!entry.value(ClipKey::audioOnly).toBool() && !link.isEmpty())for(int i=0;i<clips.size();++i) {
-        const auto mate=clips[i].toMap();if(mate.value(ClipKey::link).toString()==link && mate.value(ClipKey::audioOnly).toBool()) {
-            auto next=retime(mate);next[ClipKey::start]=entry.value(ClipKey::start);clips[i]=next;
+    auto apply=[&]() -> bool {
+        const auto prepared=speedRampState(track,index);
+        if(!prepared.value("valid").toBool()){if(error)*error=prepared.value("error").toString();return false;}
+        const auto entry=entryMapOn(track,index);
+        const double sourceRate=m_profile->fps()/interpretationFactor(m_mediaSources.value(entry.value(ClipKey::path).toString()).toMap());
+        const auto result=SpeedRampEdit::splice(entry,prepared.value("parent").toMap(),definition,normal,sourceRate);
+        if(!result.value("valid").toBool()){if(error)*error=result.value("error").toString();return false;}
+        const auto draft=SpeedRampEdit::inspect(definition);
+        if(normal) {
+            if(!entry.contains(ClipKey::retime) && !entry.contains(ClipKey::freeze) && qFuzzyCompare(entry.value(ClipKey::speed,1.).toDouble(),1.)
+                && entry.value(ClipKey::in)==result.value("in") && entry.value(ClipKey::out)==result.value("out"))return false;
+        } else if(entry.contains(ClipKey::retime) && !entry.contains(ClipKey::freeze) && prepared.value("definition").toMap()==draft.value("definition").toMap())return false;
+        const auto before=entries();auto clips=before;
+        const int at=snapshotIndexOn(clips,track,index,nullptr);if(at<0)return false;
+        const int oldEnd=entry.value(ClipKey::start).toInt()+entry.value(ClipKey::frames).toInt(),delta=result.value("delta").toInt();
+        const int primaryBefore=primaryFrameCount();const auto link=entry.value(ClipKey::link).toString();
+        auto retime=[&](QVariantMap old) {
+            const double ratio=result.value("ratio").toDouble();const int oldIn=old.value(ClipKey::in).toInt();
+            for(const auto &key:QStringList{"retime","in","out","frames","length"})old[key]=result.value(key);
+            if(result.contains("sourceOrigin"))old[ClipKey::sourceOrigin]=result.value("sourceOrigin");
+            if(normal)old.remove(ClipKey::retime);
+            old[ClipKey::speed]=1.;old.remove(ClipKey::freeze);old.remove(ClipKey::audioTiming);
+            old[ClipKey::editKeys]=EditEngine::scaledKeys(old.value(ClipKey::editKeys).toMap(),ratio,result.value("frames").toInt());
+            if(old.contains(ClipKey::videoEffects))old[ClipKey::videoEffects]=EditEngine::scaledEffects(old.value(ClipKey::videoEffects).toList(),ratio);
+            old[ClipKey::opacityKf]=EditEngine::scaledCurve(old.value(ClipKey::opacityKf).toList(),ratio);
+            old[ClipKey::volumeKf]=EditEngine::scaledCurve(old.value(ClipKey::volumeKf).toList(),ratio);
+            auto markers=old.value(ClipKey::markers).toList();for(auto &v:markers){auto m=v.toMap();m["frame"]=result.value("in").toInt()+qRound((m.value("frame").toInt()-oldIn)*ratio);v=m;}old[ClipKey::markers]=markers;
+            for(const auto &key:QStringList{"fadeIn","fadeOut"})if(old.contains(key))old[key]=qMin(result.value("frames").toInt(),qRound(old.value(key).toInt()*ratio));
+            return old;
+        };
+        auto clearTrackAudioTiming=[&](int laneTrack) {
+            for(int j=0;j<clips.size();++j) {
+                QVariantMap m=clips.at(j).toMap();
+                if(m.value(ClipKey::lane).toInt()==laneTrack && m.contains(ClipKey::audioTiming)) {
+                    m.remove(ClipKey::audioTiming);
+                    clips[j]=std::move(m);
+                }
+            }
+        };
+        if(entry.contains(ClipKey::audioTiming))clearTrackAudioTiming(track);
+        clips[at]=retime(entry);
+        QSet<int> shiftedTracks;
+        if(!entry.value(ClipKey::audioOnly).toBool() && !link.isEmpty())for(int i=0;i<clips.size();++i) {
+            const auto mate=clips[i].toMap();if(mate.value(ClipKey::link).toString()==link && mate.value(ClipKey::audioOnly).toBool()) {
+                const int mateTrack=mate.value(ClipKey::track).toInt();
+                const int mateEnd=mate.value(ClipKey::start).toInt()+mate.value(ClipKey::frames).toInt();
+                if(mate.contains(ClipKey::audioTiming))clearTrackAudioTiming(mateTrack);
+                auto next=retime(mate);next[ClipKey::start]=entry.value(ClipKey::start);
+                const int mateDelta=next.value(ClipKey::start).toInt()+next.value(ClipKey::frames).toInt()-mateEnd;
+                if(mateTrack>=1 && mateTrack!=track && mateDelta!=0) {
+                    shiftSnapshotLane(&clips,mateTrack,mateEnd,mateDelta);
+                    shiftedTracks.insert(mateTrack);
+                }
+                clips[i]=std::move(next);
+            }
         }
-    }
-    if(track>=1)shiftSnapshotLane(&clips,track,oldEnd,delta);
-    if(!rebuild(clips,before)){if(error)*error=QCoreApplication::translate("SpeedRamp","The speed edit could not be applied. The previous timing was preserved.");return false;}
-    rippleOthersFrom(track,oldEnd,track==0?primaryFrameCount()-primaryBefore:delta);
-    return true;
+        if(track>=1)shiftSnapshotLane(&clips,track,oldEnd,delta);
+        if(!rebuild(clips,before)){if(error)*error=QCoreApplication::translate("SpeedRamp","The speed edit could not be applied. The previous timing was preserved.");return false;}
+        // Tracks shifted ahead of rebuild already moved their downstream clips;
+        // hold their auto-select off so rippleOthersFrom does not shift them twice.
+        std::vector<std::pair<int,bool>> savedAuto;
+        savedAuto.reserve(size_t(shiftedTracks.size()));
+        for(const int t:std::as_const(shiftedTracks)) {
+            if(t>=0 && t<trackCount()) {
+                savedAuto.emplace_back(t,m_tracks[size_t(t)].autoSelect);
+                m_tracks[size_t(t)].autoSelect=false;
+            }
+        }
+        const auto restoreAuto=qScopeGuard([&] {
+            for(const auto &[t,was]:savedAuto)
+                if(t>=0 && t<trackCount())
+                    m_tracks[size_t(t)].autoSelect=was;
+        });
+        rippleOthersFrom(track,oldEnd,track==0?primaryFrameCount()-primaryBefore:delta);
+        return true;
+    };
+    if(!m_restoring && !handleMixesOn(track).isEmpty())
+        return withMixesHeld(track,index,apply);
+    return apply();
 }
 
 bool Timeline::setClipSpeed(int index, double speed) {
@@ -716,7 +768,9 @@ bool Timeline::setClipSpeedPlain(int track, int index, double speed) {
 
 
 void Timeline::resetForRestore() {
-    if (!m_rebuildMedia) { clear(); return; }
+    m_lastConnectedTrack = -1;
+    m_lastConnectedIndex = -1;
+    if (!m_keepProfileOnRestore) { clear(); return; }
     // Producers reference this profile. Retain it for this same-format edit;
     // loading projects and changing formats still take the ordinary clear path.
     m_tracks.clear();
@@ -747,8 +801,9 @@ bool Timeline::restore(const QVariantList &clips) {
     // (and are lifted while it runs, so a locked track still rebuilds).
     const std::vector<TrackFlags> flags = trackFlags();
     resetForRestore();
-    bool ok = restoreClips(clips);
-    applyTrackFlags(flags);
+    const bool ok = restoreClips(clips);
+    if (ok)
+        applyTrackFlags(flags);
     return ok;
 }
 
@@ -756,8 +811,9 @@ bool Timeline::restore(const QVariantList &clips,
                           const std::vector<TrackFlags> &flags) {
     if(!validRetimeEntries(clips) || !AudioTimeline::uniqueIds(clips) || !tracksWithinReason(clips))return false;
     resetForRestore();
-    bool ok = restoreClips(clips);
-    applyTrackFlags(flags);
+    const bool ok = restoreClips(clips);
+    if (ok)
+        applyTrackFlags(flags);
     return ok;
 }
 
@@ -778,7 +834,8 @@ bool Timeline::restoreLaneEntry(const ClipEntry &e, int start, int clipIndex, bo
     const QString category = ClipEntry::orDefault(e.category);
     const QString link = ClipEntry::orDefault(e.link);
     const int frameBlend = ClipEntry::orDefault(e.frameBlend);
-    const bool cropped = e.cropL != 0.0 || e.cropR != 0.0 || e.cropT != 0.0 || e.cropB != 0.0;
+    const bool cropped = e.cropL != 0.0 || e.cropR != 0.0 || e.cropT != 0.0 || e.cropB != 0.0
+                         || e.cropInvert || e.cropFeather != 0.0;
     const bool coloured = e.colorB != 0.0 || e.colorC != 1.0 || e.colorS != 1.0;
     bool placed = false;
     if (!title.isEmpty()) {
@@ -907,7 +964,8 @@ bool Timeline::dressPrimaryEntry(const ClipEntry &e, int index) {
     const QString category = ClipEntry::orDefault(e.category);
     const QString link = ClipEntry::orDefault(e.link);
     const int frameBlend = ClipEntry::orDefault(e.frameBlend);
-    const bool cropped = e.cropL != 0.0 || e.cropR != 0.0 || e.cropT != 0.0 || e.cropB != 0.0;
+    const bool cropped = e.cropL != 0.0 || e.cropR != 0.0 || e.cropT != 0.0 || e.cropB != 0.0
+                         || e.cropInvert || e.cropFeather != 0.0;
     const bool coloured = e.colorB != 0.0 || e.colorC != 1.0 || e.colorS != 1.0;
     bool ok = true;
     if (e.fadeIn > 0 || e.fadeOut > 0)
@@ -1176,12 +1234,12 @@ bool Timeline::rebuild(const QVariantList &wanted,
                           const QVariantList &fallback,
                           const std::vector<TrackFlags> &flags) {
     // A same-format edit keeps the timeline's profile (see resetForRestore).
-    RebuildMedia media;
-    QScopedValueRollback<RebuildMedia *> keep(m_rebuildMedia,
-        m_profile && m_rebuildProfileValid && !wanted.isEmpty() ? &media : m_rebuildMedia);
+    const std::vector<TrackFlags> beforeFlags = trackFlags();
+    QScopedValueRollback<bool> keep(m_keepProfileOnRestore,
+        m_profile && m_rebuildProfileValid && !wanted.isEmpty() ? true : m_keepProfileOnRestore);
     if (restore(wanted, flags))
         return true;
-    restore(fallback);
+    restore(fallback, beforeFlags);
     return false;
 }
 
@@ -1236,6 +1294,8 @@ void Timeline::clear() {
     m_tracks.clear();
     m_profile.reset();
     m_rebuildProfileValid = false;
+    m_lastConnectedTrack = -1;
+    m_lastConnectedIndex = -1;
 }
 
 int Timeline::clipCount() const {

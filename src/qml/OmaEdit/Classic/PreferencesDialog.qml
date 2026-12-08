@@ -183,202 +183,235 @@ Ui.ModalDialog {
             currentIndex: root.page
 
             // General
-            ColumnLayout {
-                spacing: Ui.Theme.s3
-                Heading { text: qsTr("General") }
-                GridLayout {
-                    columns: 2; columnSpacing: Ui.Theme.s3; rowSpacing: Ui.Theme.s2
-                    Layout.fillWidth: true
-                    Caption { text: qsTr("Density") }
-                    Ui.SegmentedControl {
-                        objectName: "prefs:density"
-                        labels: [qsTr("Compact"), qsTr("Normal"), qsTr("Comfortable")]
-                        names: ["compact", "normal", "comfortable"]
-                        tip: qsTr("Spacing and control height across the interface; type size stays the same")
-                        currentIndex: Math.max(0, names.indexOf(win.density))
-                        onActivated: function (i) { win.density = names[i] }
-                    }
-                    Caption { text: qsTr("High contrast") }
-                    Ui.Toggle {
-                        objectName: "prefs:highContrast"
-                        Accessible.name: qsTr("High contrast")
-                        tip: qsTr("Stronger control borders and brighter labels; the viewer surround stays unchanged")
-                        checked: Ui.Theme.highContrast
-                        onToggled: Ui.Theme.highContrast = checked
-                    }
-                    Caption { text: qsTr("Reduce motion") }
-                    Ui.Toggle {
-                        objectName: "prefs:reducedMotion"
-                        Accessible.name: qsTr("Reduce motion")
-                        tip: qsTr("Turn off interface transitions and spinning progress icons; video playback is unaffected")
-                        checked: Ui.Theme.reducedMotion
-                        onToggled: Ui.Theme.reducedMotion = checked
-                    }
-                    Caption { text: qsTr("Autosave") }
-                    RowLayout {
+            ScrollView {
+                ScrollBar.vertical: Ui.ScrollBar { atRest: true }
+                id: generalScroll
+                Layout.fillWidth: true; Layout.fillHeight: true
+                Layout.minimumWidth: 0; Layout.minimumHeight: 0
+                implicitWidth: 0; implicitHeight: 0
+                clip: true
+                contentWidth: availableWidth
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                ColumnLayout {
+                    width: generalScroll.availableWidth
+                    spacing: Ui.Theme.s3
+                    Heading { text: qsTr("General") }
+                    GridLayout {
+                        columns: 2; columnSpacing: Ui.Theme.s3; rowSpacing: Ui.Theme.s2
                         Layout.fillWidth: true
-                        spacing: Ui.Theme.s2
-                        Ui.ComboField {
-                            objectName: "prefs:autosave"
-                            fitsChoices: true
-                            Accessible.name: qsTr("Autosave")
-                            showsTip: false
-                            tip: qsTr("How often a recovery copy is written while playback is stopped")
-                            readonly property var minutes: [0, 1, 2, 5, 10, 15]
-                            model: [qsTr("Off"), qsTr("Every minute"), qsTr("Every 2 minutes"), qsTr("Every 5 minutes"),
-                                    qsTr("Every 10 minutes"), qsTr("Every 15 minutes")]
-                            currentIndex: Math.max(0, minutes.indexOf(backend.autosaveMinutes))
-                            onActivated: function (i) { backend.autosaveMinutes = minutes[i] }
+                        Caption { text: qsTr("Density") }
+                        Ui.SegmentedControl {
+                            objectName: "prefs:density"
+                            labels: [qsTr("Compact"), qsTr("Normal"), qsTr("Comfortable")]
+                            names: ["compact", "normal", "comfortable"]
+                            tip: qsTr("Spacing and control height across the interface; type size stays the same")
+                            currentIndex: Math.max(0, names.indexOf(win.density))
+                            onActivated: function (i) { win.density = names[i] }
                         }
-                        Note { text: qsTr("Keeps a separate recovery copy while playback is stopped, including untitled work. Your named project changes only when you save.") }
-                    }
-                    Caption { text: qsTr("New timelines start at") }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Ui.Theme.s2
-                        Ui.TimecodeField {
-                            id: newTimelineStart
-                            objectName: "prefs:newTimelineStart"
-                            start: true
-                            // Counted with room for any rate's frame numbers; what is kept is the timecode.
-                            fps: 60
-                            anyRate: true
-                            label: qsTr("New timelines start at")
-                            tip: qsTr("Starting timecode the New Timeline box offers, such as 09:59:50:00")
-                            frame: Math.max(0, Timecode.read(backend.newTimelineStart, fps))
-                            onEdited: function (f) { backend.newTimelineStart = Timecode.format(f, fps) }
+                        Caption { text: qsTr("High contrast") }
+                        Ui.Toggle {
+                            objectName: "prefs:highContrast"
+                            Accessible.name: qsTr("High contrast")
+                            tip: qsTr("Stronger control borders and brighter labels; the viewer surround stays unchanged")
+                            checked: Ui.Theme.highContrast
+                            onToggled: Ui.Theme.highContrast = checked
                         }
-                        Note { text: qsTr("The starting timecode offered for each new timeline, whatever its frame rate. Timeline Settings changes it for one timeline.") }
-                    }
-                    Caption { text: qsTr("Project backups") }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Ui.Theme.s2
-                        Ui.ValueField { objectName: "prefs:backupLimit"; showsTip: false; value: backend.backupLimit; from: 1; to: 100; decimals: 0; tip: qsTr("Previous saved versions kept per project before the oldest is removed"); onEdited: function(v) { backend.backupLimit = Math.round(v) } }
-                        Note { text: qsTr("Previous saved versions to keep per project (1–100). Older versions are removed only after a successful save.") }
-                    }
-                    Caption { text: qsTr("Recent projects") }
-                    RowLayout {
-                        spacing: Ui.Theme.s2
-                        Label {
-                            text: backend.recentProjects.length === 1 ? qsTr("1 remembered")
-                                                                      : qsTr("%1 remembered").arg(backend.recentProjects.length)
-                            color: Ui.Theme.textPrimary
-                            font.pixelSize: Ui.Theme.fsControl
+                        Caption { text: qsTr("Reduce motion") }
+                        Ui.Toggle {
+                            objectName: "prefs:reducedMotion"
+                            Accessible.name: qsTr("Reduce motion")
+                            tip: qsTr("Turn off interface transitions and spinning progress icons; video playback is unaffected")
+                            checked: Ui.Theme.reducedMotion
+                            onToggled: Ui.Theme.reducedMotion = checked
                         }
-                        FlatButton {
-                            objectName: "prefs:clearRecent"
-                            text: qsTr("Clear List")
-                            quiet: true
-                            tip: qsTr("Forget the recent projects list; the project files themselves stay")
-                            enabled: backend.recentProjects.length > 0
-                            onClicked: backend.clearRecentProjects()
+                        Caption { text: qsTr("Autosave") }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            spacing: Ui.Theme.s2
+                            Ui.ComboField {
+                                objectName: "prefs:autosave"
+                                fitsChoices: true
+                                Accessible.name: qsTr("Autosave")
+                                showsTip: false
+                                tip: qsTr("How often a recovery copy is written while playback is stopped")
+                                readonly property var minutes: [0, 1, 2, 5, 10, 15]
+                                model: [qsTr("Off"), qsTr("Every minute"), qsTr("Every 2 minutes"), qsTr("Every 5 minutes"),
+                                        qsTr("Every 10 minutes"), qsTr("Every 15 minutes")]
+                                currentIndex: Math.max(0, minutes.indexOf(backend.autosaveMinutes))
+                                onActivated: function (i) { backend.autosaveMinutes = minutes[i] }
+                            }
+                            Note { Layout.minimumWidth: 0; Layout.preferredWidth: 1; text: qsTr("Keeps a separate recovery copy while playback is stopped, including untitled work. Your named project changes only when you save.") }
                         }
+                        Caption { text: qsTr("New timelines start at") }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            spacing: Ui.Theme.s2
+                            Ui.TimecodeField {
+                                id: newTimelineStart
+                                objectName: "prefs:newTimelineStart"
+                                start: true
+                                // Counted with room for any rate's frame numbers; what is kept is the timecode.
+                                fps: 60
+                                anyRate: true
+                                label: qsTr("New timelines start at")
+                                tip: qsTr("Starting timecode the New Timeline box offers, such as 09:59:50:00")
+                                frame: Math.max(0, Timecode.read(backend.newTimelineStart, fps))
+                                onEdited: function (f) { backend.newTimelineStart = Timecode.format(f, fps) }
+                            }
+                            Note { Layout.minimumWidth: 0; Layout.preferredWidth: 1; text: qsTr("The starting timecode offered for each new timeline, whatever its frame rate. Timeline Settings changes it for one timeline.") }
+                        }
+                        Caption { text: qsTr("Project backups") }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            spacing: Ui.Theme.s2
+                            Ui.ValueField { objectName: "prefs:backupLimit"; showsTip: false; value: backend.backupLimit; from: 1; to: 100; decimals: 0; tip: qsTr("Previous saved versions kept per project before the oldest is removed"); onEdited: function(v) { backend.backupLimit = Math.round(v) } }
+                            Note { Layout.minimumWidth: 0; Layout.preferredWidth: 1; text: qsTr("Previous saved versions to keep per project (1–100). Older versions are removed only after a successful save.") }
+                        }
+                        Caption { text: qsTr("Recent projects") }
+                        RowLayout {
+                            spacing: Ui.Theme.s2
+                            Label {
+                                text: backend.recentProjects.length === 1 ? qsTr("1 remembered")
+                                                                          : qsTr("%1 remembered").arg(backend.recentProjects.length)
+                                color: Ui.Theme.textPrimary
+                                font.pixelSize: Ui.Theme.fsControl
+                            }
+                            FlatButton {
+                                objectName: "prefs:clearRecent"
+                                text: qsTr("Clear List")
+                                quiet: true
+                                tip: qsTr("Forget the recent projects list; the project files themselves stay")
+                                enabled: backend.recentProjects.length > 0
+                                onClicked: backend.clearRecentProjects()
+                            }
+                        }
+                        Caption { text: qsTr("On launch") }
+                        Note { text: qsTr("OmaEdit opens on Media; window size and track height come back as they were.") }
                     }
-                    Caption { text: qsTr("On launch") }
-                    Note { text: qsTr("The last workspace, window size and track height come back as they were.") }
+                    Item { Layout.fillHeight: true }
                 }
-                Item { Layout.fillHeight: true }
             }
 
             // Playback
-            ColumnLayout {
-                spacing: Ui.Theme.s3
-                Heading { text: qsTr("Playback") }
-                GridLayout {
-                    columns: 2; columnSpacing: Ui.Theme.s3; rowSpacing: Ui.Theme.s2
-                    Layout.fillWidth: true
-                    Caption { text: qsTr("Audio output") }
-                    Ui.ComboField {
-                        objectName: "prefs:audioOutput"
+            ScrollView {
+                ScrollBar.vertical: Ui.ScrollBar { atRest: true }
+                id: playbackScroll
+                Layout.fillWidth: true; Layout.fillHeight: true
+                Layout.minimumWidth: 0; Layout.minimumHeight: 0
+                implicitWidth: 0; implicitHeight: 0
+                clip: true
+                contentWidth: availableWidth
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                ColumnLayout {
+                    width: playbackScroll.availableWidth
+                    spacing: Ui.Theme.s3
+                    Heading { text: qsTr("Playback") }
+                    GridLayout {
+                        columns: 2; columnSpacing: Ui.Theme.s3; rowSpacing: Ui.Theme.s2
                         Layout.fillWidth: true
-                        Accessible.name: qsTr("Audio output")
-                        tip: qsTr("Device that plays the timeline and monitoring audio")
-                        model: [qsTr("System default")].concat(root.outputs.map(function (o) {
-                            return o.name + (o.default ? qsTr(" (default)") : "") }))
-                        currentIndex: Math.max(0, root.outputIds.indexOf(backend.audioOutput))
-                        onActivated: function (i) { backend.audioOutput = root.outputIds[i] }
-                    }
-                    Caption { text: qsTr("Audio buffer") }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        spacing: Ui.Theme.s2
-                        Ui.ValueField {
-                            objectName: "prefs:audioBuffer"
-                            label: qsTr("Audio buffer")
-                            showsTip: false
-                            tip: qsTr("Audio queued ahead of the picture; more resists dropouts, less responds sooner")
-                            fps: backend.fps > 0 ? backend.fps : 25
-                            value: backend.audioBufferFrames; from: 2; to: 30
-                            onEdited: function (v) { backend.audioBufferFrames = Math.round(v) }
-                        }
-                        Note { Layout.minimumWidth: 0; Layout.preferredWidth: 1; text: qsTr("Audio queued ahead of the picture while playing. More survives a busy machine without dropouts; less starts and stops sooner. Applies at once.") }
-                    }
-                    Caption { text: qsTr("Playback resolution") }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        spacing: Ui.Theme.s2
+                        Caption { text: qsTr("Audio output") }
                         Ui.ComboField {
-                            fitsChoices: true
-                            Accessible.name: qsTr("Playback resolution")
-                            tip: qsTr("Play at half or quarter of the timeline's resolution so a heavy timeline keeps its frame rate. Scopes and exports are unaffected.")
-                            model: [qsTr("Full"), qsTr("Half"), qsTr("Quarter")]
-                            currentIndex: [1,2,4].indexOf(backend.viewerSettings.previewDivisor)
-                            onActivated: function(index) { backend.setViewerOption("previewDivisor", [1,2,4][index]) }
+                            objectName: "prefs:audioOutput"
+                            Layout.fillWidth: true
+                            Accessible.name: qsTr("Audio output")
+                            tip: qsTr("Device that plays the timeline and monitoring audio")
+                            model: [qsTr("System default")].concat(root.outputs.map(function (o) {
+                                return o.name + (o.default ? qsTr(" (default)") : "") }))
+                            currentIndex: Math.max(0, root.outputIds.indexOf(backend.audioOutput))
+                            onActivated: function (i) { backend.audioOutput = root.outputIds[i] }
                         }
-                        Note { Layout.minimumWidth: 0; Layout.preferredWidth: 1; text: qsTr("Viewer and Playback controls zoom, preview quality, proxy preference and monitoring. Full-resolution exports are unaffected.") }
-                    }
-                    Caption { text: qsTr("Background render") }
-                    Ui.Toggle {
-                        objectName: "prefs:backgroundRender"
-                        label: qsTr("Render effects while idle")
-                        tip: qsTr("Automatically render affected timeline pictures after editing pauses; playback and exports take priority")
-                        checked: backend.backgroundRenderEnabled
-                        onToggled: backend.backgroundRenderEnabled = checked
-                    }
-                    Caption { text: qsTr("Playback cache") }
-                    RowLayout {
-                        Ui.ValueField {
-                            objectName: "prefs:backgroundRenderLimit"
-                            label: qsTr("Playback cache limit")
-                            tip: qsTr("Maximum disk space for this session's lossless playback pictures; changing the limit rebuilds the cache")
-                            value: backend.backgroundRenderLimit; from: 1; to: 200; decimals: 0; suffix: qsTr("GiB")
-                            onEdited: function(v) { backend.backgroundRenderLimit = Math.round(v) }
+                        Caption { text: qsTr("Audio buffer") }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            spacing: Ui.Theme.s2
+                            Ui.ValueField {
+                                objectName: "prefs:audioBuffer"
+                                label: qsTr("Audio buffer")
+                                showsTip: false
+                                tip: qsTr("Audio queued ahead of the picture; more resists dropouts, less responds sooner")
+                                fps: backend.fps > 0 ? backend.fps : 25
+                                value: backend.audioBufferFrames; from: 2; to: 30
+                                onEdited: function (v) { backend.audioBufferFrames = Math.round(v) }
+                            }
+                            Note { Layout.minimumWidth: 0; Layout.preferredWidth: 1; text: qsTr("Audio queued ahead of the picture while playing. More survives a busy machine without dropouts; less starts and stops sooner. Applies at once.") }
                         }
-                        Ui.ToolButton {
-                            objectName: "prefs:clearPlaybackCache"
-                            text: qsTr("Clear")
-                            tip: qsTr("Delete the current playback cache; automatic rendering starts again after the next edit")
-                            onClicked: backend.backgroundRenderAction("clear")
+                        Caption { text: qsTr("Playback resolution") }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            spacing: Ui.Theme.s2
+                            Ui.ComboField {
+                                fitsChoices: true
+                                Accessible.name: qsTr("Playback resolution")
+                                tip: qsTr("Play at half or quarter of the timeline's resolution so a heavy timeline keeps its frame rate. Scopes and exports are unaffected.")
+                                model: [qsTr("Full"), qsTr("Half"), qsTr("Quarter")]
+                                currentIndex: [1,2,4].indexOf(backend.viewerSettings.previewDivisor)
+                                onActivated: function(index) { backend.setViewerOption("previewDivisor", [1,2,4][index]) }
+                            }
+                            Note { Layout.minimumWidth: 0; Layout.preferredWidth: 1; text: qsTr("Viewer and Playback controls zoom, preview quality, proxy preference and monitoring. Full-resolution exports are unaffected.") }
                         }
-                        Ui.ToolButton {
-                            objectName: "prefs:rebuildPlaybackCache"
-                            text: qsTr("Render")
-                            tip: qsTr("Build playback pictures for effects in the current sequence")
-                            enabled: backend.backgroundRenderEnabled && backend.hasVideo
-                            onClicked: backend.backgroundRenderAction("retry")
+                        Caption { text: qsTr("Background render") }
+                        Ui.Toggle {
+                            objectName: "prefs:backgroundRender"
+                            label: qsTr("Render effects while idle")
+                            tip: qsTr("Automatically render affected timeline pictures after editing pauses; playback and exports take priority")
+                            checked: backend.backgroundRenderEnabled
+                            onToggled: backend.backgroundRenderEnabled = checked
+                        }
+                        Caption { text: qsTr("Playback cache") }
+                        RowLayout {
+                            Ui.ValueField {
+                                objectName: "prefs:backgroundRenderLimit"
+                                label: qsTr("Playback cache limit")
+                                tip: qsTr("Maximum disk space for this session's lossless playback pictures; changing the limit rebuilds the cache")
+                                value: backend.backgroundRenderLimit; from: 1; to: 200; decimals: 0; suffix: qsTr("GiB")
+                                onEdited: function(v) { backend.backgroundRenderLimit = Math.round(v) }
+                            }
+                            Ui.ToolButton {
+                                objectName: "prefs:clearPlaybackCache"
+                                text: qsTr("Clear")
+                                tip: qsTr("Delete the current playback cache; automatic rendering starts again after the next edit")
+                                onClicked: backend.backgroundRenderAction("clear")
+                            }
+                            Ui.ToolButton {
+                                objectName: "prefs:rebuildPlaybackCache"
+                                text: qsTr("Render")
+                                tip: qsTr("Build playback pictures for effects in the current sequence")
+                                enabled: backend.backgroundRenderEnabled && backend.hasVideo
+                                onClicked: backend.backgroundRenderAction("retry")
+                            }
+                        }
+                        Caption { text: qsTr("Hover Preview") }
+                        Ui.Toggle {
+                            objectName: "prefs:skimming"
+                            label: {
+                                const k = Ui.Commands.hint("view.skimming")
+                                return k ? qsTr("Hovering the timeline scrubs the picture (%1)").arg(k)
+                                         : qsTr("Hovering the timeline scrubs the picture")
+                            }
+                            tip: qsTr("Move the picture as the pointer hovers the timeline, without clicking")
+                            checked: win.skimEnabled
+                            onToggled: win.skimEnabled = checked
+                        }
+                        Caption { text: qsTr("Snapping") }
+                        Ui.Toggle {
+                            objectName: "prefs:snapping"
+                            label: {
+                                const k = Ui.Commands.hint("view.snapping")
+                                return k ? qsTr("Drags snap to edits, the playhead and markers (%1)").arg(k)
+                                         : qsTr("Drags snap to edits, the playhead and markers")
+                            }
+                            tip: qsTr("Pull dragged clips and edges onto edits, the playhead and markers")
+                            checked: win.snapEnabled
+                            onToggled: win.snapEnabled = checked
                         }
                     }
-                    Caption { text: qsTr("Hover Preview") }
-                    Ui.Toggle {
-                        objectName: "prefs:skimming"
-                        label: qsTr("Hovering the timeline scrubs the picture (S)")
-                        tip: qsTr("Move the picture as the pointer hovers the timeline, without clicking")
-                        checked: win.skimEnabled
-                        onToggled: win.skimEnabled = checked
-                    }
-                    Caption { text: qsTr("Snapping") }
-                    Ui.Toggle {
-                        objectName: "prefs:snapping"
-                        label: qsTr("Drags snap to edits, the playhead and markers (N)")
-                        tip: qsTr("Pull dragged clips and edges onto edits, the playhead and markers")
-                        checked: win.snapEnabled
-                        onToggled: win.snapEnabled = checked
-                    }
+                    Item { Layout.fillHeight: true }
                 }
-                Item { Layout.fillHeight: true }
             }
 
             // Media (it scrolls in a short window, as Storage does)

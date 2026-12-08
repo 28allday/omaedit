@@ -68,7 +68,8 @@ class Engine {
 public:
     virtual ~Engine() = default;
 
-    // Tries Vulkan unless told otherwise, falls back to the CPU twin. Never null.
+    // Tries Vulkan unless told otherwise, falling back to the CPU twin in
+    // Mode::Auto. Returns null only when Mode::Vulkan cannot start Vulkan.
     static std::unique_ptr<Engine> create(Mode mode = Mode::Auto, int deviceIndex = -1);
 
     virtual bool isGpu() const = 0;
@@ -195,6 +196,17 @@ public:
     // then reads the picture and counts it with src/scopes.cpp, its twin).
     virtual bool countScopes(int source, const ColourProgram *program, const ScopeLayout &layout, std::vector<uint32_t> &cells) {
         (void)source; (void)program; (void)layout; (void)cells;
+        return false;
+    }
+    // Split form of countScopes so callers can batch scope counting into the
+    // same GPU submission as the display readback, then harvest the counts
+    // once that submission finishes. Default returns false.
+    virtual bool recordCountScopes(int source, const ColourProgram *program, const ScopeLayout &layout) {
+        (void)source; (void)program; (void)layout;
+        return false;
+    }
+    virtual bool harvestScopes(const ScopeLayout &layout, std::vector<uint32_t> &cells) {
+        (void)layout; (void)cells;
         return false;
     }
     // The canvas in an output's format and colour (see OutputColour and

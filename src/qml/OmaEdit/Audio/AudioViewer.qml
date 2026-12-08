@@ -115,22 +115,22 @@ Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
             y: transport.stacked ? Theme.hControl : 0
             spacing: 0
-            IconButton { iconName: "skip-back"; shortcut: "Home"; enabled: root.hasMedia; Accessible.name: qsTr("Go to start"); onClicked: root.startRequested() }
-            IconButton { iconName: "rewind"; shortcut: "J"; enabled: root.hasMedia; Accessible.name: qsTr("Shuttle back"); onClicked: root.shuttled(-1) }
-            IconButton { iconName: "chevron-left"; shortcut: "←"; enabled: root.hasMedia; Accessible.name: qsTr("Step back"); onClicked: root.stepRequested(-1) }
+            IconButton { iconName: "skip-back"; commandId: "transport.start"; enabled: root.hasMedia; Accessible.name: qsTr("Go to start"); onClicked: root.startRequested() }
+            IconButton { iconName: "rewind"; commandId: "transport.reverse"; enabled: root.hasMedia; Accessible.name: qsTr("Shuttle back"); onClicked: root.shuttled(-1) }
+            IconButton { iconName: "chevron-left"; commandId: "transport.previous-frame"; enabled: root.hasMedia; Accessible.name: qsTr("Step back"); onClicked: root.stepRequested(-1) }
             IconButton {
                 objectName: "audioPlay"
                 iconName: root.playing ? "pause" : "play"
-                shortcut: "Space"
+                commandId: "transport.play"
                 enabled: root.hasMedia
                 iconColor: Theme.textPrimary
                 Accessible.name: root.playing ? qsTr("Pause") : qsTr("Play")
                 onClicked: root.playToggled()
             }
-            IconButton { iconName: "chevron-right"; shortcut: "→"; enabled: root.hasMedia; Accessible.name: qsTr("Step forward"); onClicked: root.stepRequested(1) }
-            IconButton { iconName: "fast-forward"; shortcut: "L"; enabled: root.hasMedia; Accessible.name: qsTr("Shuttle forward"); onClicked: root.shuttled(1) }
-            IconButton { iconName: "skip-forward"; shortcut: "End"; enabled: root.hasMedia; Accessible.name: qsTr("Go to end"); onClicked: root.endRequested() }
-            IconButton { objectName: "audioLoop"; iconName: "refresh-cw"; checked: root.loop; Accessible.name: qsTr("Loop range"); onClicked: root.loopToggled(!root.loop) }
+            IconButton { iconName: "chevron-right"; commandId: "transport.next-frame"; enabled: root.hasMedia; Accessible.name: qsTr("Step forward"); onClicked: root.stepRequested(1) }
+            IconButton { iconName: "fast-forward"; commandId: "transport.forward"; enabled: root.hasMedia; Accessible.name: qsTr("Shuttle forward"); onClicked: root.shuttled(1) }
+            IconButton { iconName: "skip-forward"; commandId: "transport.end"; enabled: root.hasMedia; Accessible.name: qsTr("Go to end"); onClicked: root.endRequested() }
+            IconButton { objectName: "audioLoop"; iconName: "refresh-cw"; commandId: "transport.loop"; checked: root.loop; Accessible.name: qsTr("Loop range"); onClicked: root.loopToggled(!root.loop) }
         }
         Row {
             id: durationRow

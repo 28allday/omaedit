@@ -47,6 +47,42 @@ void Backend::setupAudio() {
         if (!m_recorder->error().isEmpty())
             setStatus(m_recorder->error());
     });
+    connect(m_recorder, &Recorder::finished, this, [this](const QString &path, double seconds) {
+        if (m_recordTrack < 0)
+            return;
+        m_adrStopTimer->stop();
+        pause();
+        const int track = m_recordTrack;
+        const int start = m_recordStart;
+        const QString cueId = m_recordCue;
+        m_recordTrack = -1;
+        m_recordCue.clear();
+        emit recordingChanged();
+        if (path.isEmpty() || !QFileInfo::exists(path) || QFileInfo(path).size() <= 44) {
+            setStatus(m_recorder->error().isEmpty() ? tr("Nothing was recorded.") : m_recorder->error());
+            return;
+        }
+        const double fps = m_fps > 0.0 ? m_fps : 25.0;
+        const int frames = seconds > 0.0 ? qMax(1, qRound(seconds * fps)) : qMax(1, m_position - start);
+        if (cueId.isEmpty())
+            placeTake(path, track, start, frames);
+        else {
+            auto cues = m_adrCues;
+            for (int i = 0; i < cues.size(); ++i) {
+                auto cue = cues[i].toMap();
+                if (cue.value("id").toString() != cueId) continue;
+                auto takes = cue.value("takes").toList();
+                takes.append(QVariantMap{{"path", path}, {"start", start}, {"rating", 0}, {"promoted", false}});
+                cue["takes"] = takes;
+                cue["status"] = "recorded";
+                cues[i] = cue;
+                break;
+            }
+            setAdrCues(cues);
+            m_soundLibrary->addPaths({path});
+        }
+        emit takeRecorded(path, track, start);
+    });
     connect(m_recorder, &Recorder::recordingFailed, this, [this](const QString &, const QString &message) {
         m_adrStopTimer->stop();
         pause();
@@ -55,6 +91,20 @@ void Backend::setupAudio() {
         emit recordingChanged();
         setStatus(message);
         emit failed(message);
+    });
+    m_recorder->setMonitorVolume(m_monitorVolume);
+    connect(this, &Backend::monitorVolumeChanged, this, [this] {
+        m_recorder->setMonitorVolume(m_monitorVolume);
+    });
+    // Device hot-plug: refresh the output list and let the playback worker
+    // recover from an earlier device failure on the new/restored output.
+    auto *audioDevices = new QMediaDevices(this);
+    connect(audioDevices, &QMediaDevices::audioOutputsChanged, this, [this] {
+        const QString output = m_audioOutput;
+        QMetaObject::invokeMethod(m_worker, [worker = m_worker, output] {
+            worker->setAudioOutput(output, true);
+        }, Qt::QueuedConnection);
+        emit preferencesChanged();
     });
     // Audio the project library holds joins the sound library too.
     connect(this, &Backend::libraryChanged, this, [this] {
@@ -231,25 +281,16 @@ QString Backend::stopRecording() {
         return QString();
     m_adrStopTimer->stop();
     pause();
-    const int track = m_recordTrack;
-    const int start = m_recordStart;
     const QString path = m_recorder->stop();
-    m_recordTrack = -1;
-    emit recordingChanged();
-    if (path.isEmpty() || !QFileInfo::exists(path) || QFileInfo(path).size() <= 44) {
+    // Normally handled synchronously via Recorder::finished or recordingFailed;
+    // clear local state if the recorder was already stopped.
+    if (m_recordTrack >= 0) {
+        m_recordTrack = -1;
         m_recordCue.clear();
-        setStatus(m_recorder->error().isEmpty() ? tr("Nothing was recorded.") : m_recorder->error());
+        emit recordingChanged();
+    }
+    if (path.isEmpty() || !QFileInfo::exists(path) || QFileInfo(path).size() <= 44)
         return QString();
-    }
-    if(m_recordCue.isEmpty())placeTake(path, track, start, qMax(1, m_position - start));
-    else {
-        auto cues=m_adrCues;
-        for(int i=0;i<cues.size();++i){auto cue=cues[i].toMap();if(cue.value("id").toString()!=m_recordCue)continue;
-            auto takes=cue.value("takes").toList();takes.append(QVariantMap{{"path",path},{"start",start},{"rating",0},{"promoted",false}});
-            cue["takes"]=takes;cue["status"]="recorded";cues[i]=cue;break;}
-        setAdrCues(cues);m_soundLibrary->addPaths({path});m_recordCue.clear();
-    }
-    emit takeRecorded(path, track, start);
     return path;
 }
 

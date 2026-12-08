@@ -566,15 +566,16 @@ void PlayerWorker::processStripTile() {
         // there, and the next play began with each of them seeking back.
         m_timeline.setAside(true);
         const auto atPlayhead = qScopeGuard([this] { m_timeline.setAside(false); });
-        tile = sourceJob    ? m_preview.frameAt(job.positions.at(i))
+        tile = sourceJob    ? WorkingFrame::shown(m_preview.frameAt(job.positions.at(i)))
                : timedJob ? WorkingFrame::shown(job.timedTimeline->decodeAt(job.positions.at(i),false).image)
-               : libraryJob ? job.player->frameAt(job.positions.at(i))
+               : libraryJob ? WorkingFrame::shown(job.player->frameAt(job.positions.at(i)))
                             : WorkingFrame::shown(story->decodeAt(job.positions.at(i), false).image);
         // A seek or stop takes priority over background decorations. Leave
         // this tile pending; the next idle pass retries if the job survives.
         if(RenderScope::cancelled()){scheduleStripWork();return;}
         if (!tile.isNull()) {
-            tile = tile.scaledToHeight(90, Qt::SmoothTransformation);
+            if (tile.height() != kTileHeight)
+                tile = tile.scaledToHeight(kTileHeight, Qt::SmoothTransformation);
             m_stripCache.insert(key, new QImage(tile), qMax(1, int((tile.sizeInBytes()+1023)/1024)));
         }
     }
@@ -855,8 +856,7 @@ void PlayerWorker::makeTiles(StripJob &job) {
                     break;
                 }
                 StageTimer::Scope timedDraw("decor.tile.draw");
-                tile = player->frameAt(positions.at(i));
-                if (!tile.isNull()) tile = tile.scaledToHeight(kTileHeight, Qt::SmoothTransformation);
+                tile = asTile(player->frameAt(positions.at(i)));
             }
             // Given up for a seek, an edit or play: the tile stays owed. (One
             // that was finished all the same is kept.)

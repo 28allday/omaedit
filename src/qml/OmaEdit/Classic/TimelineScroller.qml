@@ -244,9 +244,20 @@ Flickable {
     readonly property var pinnedConnected: {
         var out = []
         if (win.selectedConnectedIndex >= 0) out.push(win.selectedConnectedIndex)
-        for (var i = 0; i < backend.connected.length; ++i)
-            for (var j = 0; j < win.extraSelection.length; ++j)
-                if (backend.connected[i].track === win.extraSelection[j].track && backend.connected[i].index === win.extraSelection[j].index) out.push(i)
+        const extras = win.extraSelection
+        if (extras.length === 0) return out
+        const wanted = Object.create(null)
+        let anyConnected = false
+        for (let j = 0; j < extras.length; ++j) {
+            if (extras[j].track !== 0) {
+                wanted[extras[j].track + ":" + extras[j].index] = true
+                anyConnected = true
+            }
+        }
+        if (!anyConnected) return out
+        const conn = backend.connected
+        for (let i = 0; i < conn.length; ++i)
+            if (wanted[conn[i].track + ":" + conn[i].index]) out.push(i)
         return out
     }
     component ClipWindow: TimelineWindowModel {
@@ -1197,7 +1208,40 @@ Flickable {
     // and looked up by position, so moving the mouse over a long timeline
     // does not walk its clips. track → [{frame, before, after}] in order,
     // the cut's frame as drawn and the frames of the block either side.
-    readonly property var cutStore: ({ cuts: null })
+    readonly property var cutStore: ({ cuts: null, places: null, spans: null })
+    function lanePlaces() {
+        if (cutStore.places === null)
+            cutStore.places = win.snapping.lanesByPlace(backend.connected)
+        return cutStore.places
+    }
+    function spansOf(track) {
+        if (cutStore.spans === null) {
+            const byTrack = {}
+            const places = lanePlaces()
+            const story = backend.timeline
+            const v1 = []
+            for (let i = 0; i < story.length; ++i) {
+                const c = story[i]
+                if (c.gap === true) continue
+                const b = win.snapping.drawn(c)
+                v1.push({ track: 0, index: i, start: b.start, frames: b.frames, audioOnly: false })
+            }
+            v1.sort(function (p, q) { return p.start - q.start })
+            byTrack[0] = v1
+            const conn = backend.connected
+            for (let j = 0; j < conn.length; ++j) {
+                const e = conn[j]
+                const b = win.snapping.drawn(e, places)
+                if (byTrack[e.track] === undefined) byTrack[e.track] = []
+                byTrack[e.track].push({ track: e.track, index: e.index, start: b.start, frames: b.frames, audioOnly: e.audioOnly === true })
+            }
+            for (const key in byTrack)
+                if (key !== "0") byTrack[key].sort(function (p, q) { return p.start - q.start })
+            cutStore.spans = byTrack
+        }
+        const list = cutStore.spans[track]
+        return list === undefined ? [] : list
+    }
     function cutsOf(track) {
         if (cutStore.cuts === null) {
             const byTrack = {}
@@ -1238,7 +1282,11 @@ Flickable {
     }
     Connections {
         target: backend
-        function onTimelineEntriesChanged() { timelineScroll.cutStore.cuts = null }
+        function onTimelineEntriesChanged() {
+            timelineScroll.cutStore.cuts = null
+            timelineScroll.cutStore.places = null
+            timelineScroll.cutStore.spans = null
+        }
     }
     // cutZone for a column-space point ("" off every cut).
     function cutZoneAt(x, y) {
@@ -1264,25 +1312,41 @@ Flickable {
     // The block under a column-space point, with its column-space box:
     // {track, index, x, y, width, height}, or null.
     function blockBoxAt(x, y) {
-        var hits = blocksIn(x, y, 1, 1)
-        if (hits.length === 0 || timelineScroll.shownFrames <= 0)
+        const track = trackAtY(y)
+        if (track < 0 || timelineScroll.shownFrames <= 0)
             return null
-        var e = win.selection.trackEntry(hits[0].track, hits[0].index)
-        if (e === null)
+        const spans = spansOf(track)
+        if (spans.length === 0)
             return null
-        var W = timelineScroll.contentWidth
-        var block = win.snapping.drawn(e)
-        var box = { track: e.track, index: e.index,
-                    x: block.start / timelineScroll.shownFrames * W, width: block.frames / timelineScroll.shownFrames * W }
-        if (e.track === 0) {
-            box.y = storyline.y
-            box.height = storyline.height
+        let boxY = 0, boxH = 0
+        if (track === 0) {
+            boxY = storyline.y
+            boxH = storyline.height
         } else {
-            var audio = e.audioOnly === true
-            box.y = (audio ? audioLane.y : connectedLane.y) + win.lanes.laneY(e.track, audio) + 2
-            box.height = win.lanes.trackHeightFor(e.track) - 4
+            const audio = spans[0].audioOnly
+            const list = audio ? win.laneKinds.audio : win.laneKinds.video
+            if (list.indexOf(track) < 0)
+                return null
+            boxY = (audio ? audioLane.y : connectedLane.y) + win.lanes.laneY(track, audio) + 2
+            boxH = win.lanes.trackHeightFor(track) - 4
         }
-        return box
+        if (y + 1 <= boxY || y >= boxY + boxH)
+            return null
+        const perFrame = timelineScroll.contentWidth / timelineScroll.shownFrames
+        let low = 0, high = spans.length
+        while (low < high) {
+            const mid = (low + high) >> 1
+            if (spans[mid].start * perFrame < x + 1) low = mid + 1
+            else high = mid
+        }
+        for (let k = low - 1; k >= 0; --k) {
+            const s = spans[k]
+            const bx = s.start * perFrame, bw = s.frames * perFrame
+            if (bx < x + 1 && bx + bw > x)
+                return { track: s.track, index: s.index, x: bx, width: bw, y: boxY, height: boxH }
+            if (bx + bw <= x) break
+        }
+        return null
     }
     function trimZoneAt(x, y) {
         var box = blockBoxAt(x, y)
@@ -1362,7 +1426,7 @@ Flickable {
                     cb.frames / timelineScroll.shownFrames * W, storyline.height))
                 out.push({ track: 0, index: i })
         }
-        const lanes = backend.connected, count = lanes.length, places = win.snapping.lanesByPlace(lanes)
+        const lanes = backend.connected, count = lanes.length, places = lanePlaces()
         for (var j = 0; j < count; j++) {
             var e = lanes[j]
             var audio = e.audioOnly === true

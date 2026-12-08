@@ -5,11 +5,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QSaveFile>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QTextStream>
 #include <QUrl>
+#include <QVector>
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
 #include <QtMath>
@@ -62,9 +64,16 @@ qint64 timecodeFrames(const QString &tc, double fps, bool *ok, bool forceDrop) {
 
 // ── editor → document ─────────────────────────────────────────────────────
 namespace {
-QVariantMap libraryEntry(const QVariantList &library, const QString &path) {
-    for (const QVariant &v : library) if (v.toMap().value(QStringLiteral("path")).toString() == path) return v.toMap();
-    return {};
+QHash<QString, QVariantMap> indexLibrary(const QVariantList &library) {
+    QHash<QString, QVariantMap> byPath;
+    byPath.reserve(library.size());
+    for (const QVariant &v : library) {
+        QVariantMap map = v.toMap();
+        const QString path = map.value(QStringLiteral("path")).toString();
+        if (!byPath.contains(path))
+            byPath.insert(path, std::move(map));
+    }
+    return byPath;
 }
 qint64 libraryTimecode(const QVariantMap &entry) {
     if (entry.contains(QStringLiteral("startTimecodeFrames"))) return entry.value(QStringLiteral("startTimecodeFrames")).toLongLong();
@@ -110,9 +119,16 @@ Document fromTimeline(const QVariantList &storyline, const QVariantList &connect
         const auto m = v.toMap();
         doc.markers.append({m.value(QStringLiteral("frame")).toInt(), m.value(QStringLiteral("text")).toString(), m.value(QStringLiteral("type")).toString()});
     }
-    QVariantList entries = storyline + connected;
+    const QHash<QString, QVariantMap> libraryByPath = indexLibrary(library);
+    const QVariantList entries = storyline + connected;
     int lanes = 1;
     for (const QVariant &v : entries) lanes = qMax(lanes, v.toMap().value(QStringLiteral("lane")).toInt() + 1);
+    QVector<QList<QVariantMap>> byLane(lanes);
+    for (const QVariant &v : entries) {
+        QVariantMap map = v.toMap();
+        const int lane = map.value(QStringLiteral("lane")).toInt();
+        if (lane >= 0 && lane < lanes) byLane[lane].append(std::move(map));
+    }
     QList<Track> video, audio;
     for (int lane = 0; lane < lanes; ++lane) {
         const auto flags = lane < tracks.size() ? tracks.at(lane).toMap() : QVariantMap();
@@ -129,8 +145,7 @@ Document fromTimeline(const QVariantList &storyline, const QVariantList &connect
         v.locked = a.locked = flags.value(QStringLiteral("locked")).toBool();
         v.muted = a.muted = flags.value(QStringLiteral("muted")).toBool();
         v.disabled = a.disabled = flags.value(QStringLiteral("disabled")).toBool();
-        QList<QVariantMap> ordered;
-        for (const QVariant &e : entries) if (e.toMap().value(QStringLiteral("lane")).toInt() == lane) ordered.append(e.toMap());
+        QList<QVariantMap> &ordered = byLane[lane];
         std::sort(ordered.begin(), ordered.end(), [](const QVariantMap &x, const QVariantMap &y) {
             return x.value(QStringLiteral("start")).toInt() < y.value(QStringLiteral("start")).toInt(); });
         for (const QVariantMap &e : ordered) {
@@ -163,7 +178,7 @@ Document fromTimeline(const QVariantList &storyline, const QVariantList &connect
                 doc.notes.append(QStringLiteral("%1: nested clips export as a placeholder").arg(item.name));
             } else if (item.path.startsWith(QStringLiteral("color:"))) { item.kind = Item::Gap; item.path.clear(); }
             if (!item.path.isEmpty()) {
-                const auto lib = libraryEntry(library, item.path);
+                const auto lib = libraryByPath.value(item.path);
                 if(e.contains("sourceOrigin")) {
                     auto source=lib;const auto metadata=e.value("sourceMeta").toMap();
                     for(auto it=metadata.begin();it!=metadata.end();++it)source[it.key()]=it.value();
@@ -206,16 +221,27 @@ Placement toEntries(const Document &doc, double projectFps, const QVariantList &
     const double targetRate = projectFps > 0 ? projectFps : doc.fps();
     const double scale = doc.fps() > 0 && projectFps > 0 ? projectFps / doc.fps() : 1.0;
     auto frames = [&](qint64 f) { return int(qRound64(f * scale)); };
+    const QHash<QString, QVariantMap> libraryByPath = indexLibrary(library);
     QList<Track> video, audio;
     for (const Track &t : doc.tracks) (t.kind == Track::Video ? video : audio).append(t);
     // Audio items that mirror a video item (same file, start and length)
     // ride that video entry; the rest become audio-only entries on lanes of
     // their own, after the video lanes.
+    QHash<QString, QList<const Item *>> videoByPath;
+    for (const Track &v : std::as_const(video))
+        for (const Item &i : v.items)
+            if (i.kind == Item::Clip && !i.videoOnly)
+                videoByPath[i.path].append(&i);
     auto mirrored = [&](const Item &a) {
-        for (const Track &v : video) for (const Item &i : v.items)
-            if (i.kind == Item::Clip && i.path == a.path && i.start == a.start && i.duration == a.duration
+        const auto it = videoByPath.constFind(a.path);
+        if (it == videoByPath.constEnd()) return false;
+        for (const Item *ip : it.value()) {
+            const Item &i = *ip;
+            if (i.start == a.start && i.duration == a.duration
                 && i.sourceIn == a.sourceIn && i.speed == a.speed && i.retime == a.retime
-                && i.extras.value("sourceOrigin")==a.extras.value("sourceOrigin") && !i.videoOnly) return true;
+                && i.extras.value("sourceOrigin") == a.extras.value("sourceOrigin"))
+                return true;
+        }
         return false;
     };
     QList<Track> lanes = video;
@@ -261,7 +287,7 @@ Placement toEntries(const Document &doc, double projectFps, const QVariantList &
                 e.insert(QStringLiteral("in"), 0); e.insert(QStringLiteral("out"), duration - 1);
                 e.insert(QStringLiteral("frames"), duration); e.insert(QStringLiteral("length"), duration);
             } else {
-                const auto lib = libraryEntry(library, item.path);
+                const auto lib = libraryByPath.value(item.path);
                 const double libraryRate = lib.value(QStringLiteral("fps"), targetRate).toDouble();
                 const double libraryScale = libraryRate > 0 ? targetRate / libraryRate : 1.;
                 const double fileClock = libraryTimecodeSeconds(lib, targetRate);
@@ -271,10 +297,12 @@ Placement toEntries(const Document &doc, double projectFps, const QVariantList &
                 if (item.sourceTimecodeFrames >= 0 && !lib.isEmpty()) {
                     const qint64 fileTc = libraryTimecode(lib);
                     if (item.retime.isEmpty() && (item.sourceTimecodeSeconds >= 0 ? fileClock >= 0 : fileTc >= 0)) {
+                        const double libFps = lib.value(QStringLiteral("fps")).toDouble();
+                        const double fileTcAtTarget = libFps > 0 ? double(fileTc) * targetRate / libFps : double(fileTc) * scale;
                         const double shift = item.sourceTimecodeSeconds >= 0
                             ? (item.sourceTimecodeSeconds - fileClock) * targetRate
-                            : frames(item.sourceTimecodeFrames) - frames(fileTc);
-                        sourceIn = qMax(0, qRound(sourceIn + shift));
+                            : double(item.sourceTimecodeFrames) * scale - fileTcAtTarget;
+                        sourceIn = qMax(0, qRound(sourceIn + shift / qAbs(speed)));
                     }
                 }
                 const int in = qMax(0, sourceIn - pendingMixIn);
@@ -517,8 +545,9 @@ bool read(const QString &path, const QString &format, Document *document, QStrin
 QString writeEdl(const Document &doc, const QString &title, QString *error) {
     if (requiresMappedTiming(doc, error)) return {};
     const QList<Track> tracks = doc.tracks;
-    QList<Track> video; for (const Track &t : tracks) if (t.kind == Track::Video) video.append(t);
-    if (video.isEmpty()) { if (error) *error = QStringLiteral("Nothing to export: the sequence has no video track."); return {}; }
+    QList<Track> video, audio;
+    for (const Track &t : tracks) (t.kind == Track::Video ? video : audio).append(t);
+    if (video.isEmpty() && audio.isEmpty()) { if (error) *error = QStringLiteral("Nothing to export: the sequence has no tracks."); return {}; }
     const double fps = doc.fps();
     // Every timecode is written as the screen counts it: non-drop, at 29.97
     // and 59.94 too, so the file says what the editor saw.
@@ -542,32 +571,85 @@ QString writeEdl(const Document &doc, const QString &title, QString *error) {
         s << QString("%1  %2 %3 %4 %5 %6 %7 %8 %9\n").arg(ev, 3, 10, QChar('0')).arg(r, -8).arg(ch, -4).arg(kind, -1)
                  .arg(kind == "D" ? QString("%1").arg(dur, 3, 10, QChar('0')) : QString(), -4).arg(si, so, ri, ro);
     };
+    // Index A1 clips by path so synced detached-audio V1/A1 pairs combine into
+    // standard AA/V events without duplicating them as separate audio events.
+    QHash<QString, QList<int>> a1ByPath;
+    QVector<bool> a1Used;
+    if (!audio.isEmpty()) {
+        const auto &a1Items = audio.first().items;
+        a1Used.resize(a1Items.size(), false);
+        for (int i = 0; i < a1Items.size(); ++i)
+            if (a1Items.at(i).kind == Item::Clip && !a1Items.at(i).path.isEmpty())
+                a1ByPath[a1Items.at(i).path].append(i);
+    }
+    auto matchA1 = [&](const Item &i) {
+        if (audio.isEmpty() || i.kind != Item::Clip || i.path.isEmpty()) return false;
+        const auto it = a1ByPath.constFind(i.path);
+        if (it == a1ByPath.constEnd()) return false;
+        const auto &a1Items = audio.first().items;
+        for (const int idx : it.value()) {
+            if (a1Used.at(idx)) continue;
+            const Item &a = a1Items.at(idx);
+            if (a.start == i.start && a.duration == i.duration && a.sourceIn == i.sourceIn
+                && qFuzzyCompare(a.speed == 0.0 ? 1.0 : a.speed, i.speed == 0.0 ? 1.0 : i.speed)
+                && a.transitionOut == i.transitionOut) {
+                a1Used[idx] = true;
+                return true;
+            }
+        }
+        return false;
+    };
+    auto writeEvent = [&](const Item &item, const QString &channel, int &pendingOverlap, Item &previous) {
+        const double a = qAbs(item.speed == 0.0 ? 1.0 : item.speed);
+        const qint64 srcIn = qRound64(item.sourceIn * a), srcOut = qRound64((item.sourceIn + item.duration) * a);
+        ++event;
+        if (pendingOverlap > 0) {
+            // Two-line event: the outgoing source holds, the incoming dissolves in over `pendingOverlap` frames.
+            const qint64 pIn = qRound64((previous.sourceIn + previous.duration - previous.transitionOut) * qAbs(previous.speed == 0.0 ? 1.0 : previous.speed));
+            line(event, reel(previous), channel, "C", 0, srcTc(previous, pIn), srcTc(previous, pIn), recTc(item.start - pendingOverlap), recTc(item.start - pendingOverlap));
+            const qint64 headIn = qRound64((item.sourceIn - pendingOverlap) * a);
+            line(event, reel(item), channel, "D", pendingOverlap, srcTc(item, qMax<qint64>(0, headIn)), srcTc(item, srcOut), recTc(item.start - pendingOverlap), recTc(item.start + item.duration));
+        } else {
+            // A cut runs to where its dissolve (if any) begins; the dissolve event carries the rest.
+            line(event, reel(item), channel, "C", 0, srcTc(item, srcIn), srcTc(item, qRound64((item.sourceIn + item.duration - item.transitionOut) * a)), recTc(item.start), recTc(item.start + item.duration - item.transitionOut));
+        }
+        if (item.kind == Item::Clip && !item.path.isEmpty()) s << "* FROM CLIP NAME: " << item.name << "\n* SOURCE FILE: " << item.path << "\n";
+        if (!qFuzzyCompare(a, 1.0) || item.speed < 0) s << "M2   " << reel(item) << "  " << QString::number(item.speed * fps, 'f', 1) << "  " << srcTc(item, srcIn) << "\n";
+        if (!item.enabled) s << "* DISABLED\n";
+        for (const Marker &m : item.markers) s << "* MARKER " << timecode(m.frame, fps) << " " << m.text << "\n";
+        pendingOverlap = item.transitionOut;
+        previous = item;
+    };
     for (int v = 0; v < video.size(); ++v) {
         const Track &track = video.at(v);
         if (v > 0) s << "\n* V" << (v + 1) << " " << track.name << "\n";
         int pendingOverlap = 0; Item previous;
         for (const Item &item : track.items) {
             if (item.kind == Item::Gap && pendingOverlap == 0) continue; // black between events is implied by record times
-            const QString channel = item.audioOnly ? QStringLiteral("AA") : item.videoOnly || item.kind == Item::Gap ? QStringLiteral("V") : QStringLiteral("AA/V");
-            const double a = qAbs(item.speed == 0.0 ? 1.0 : item.speed);
-            const qint64 srcIn = qRound64(item.sourceIn * a), srcOut = qRound64((item.sourceIn + item.duration) * a);
-            ++event;
-            if (pendingOverlap > 0) {
-                // Two-line event: the outgoing source holds, the incoming dissolves in over `pendingOverlap` frames.
-                const qint64 pIn = qRound64((previous.sourceIn + previous.duration - previous.transitionOut) * qAbs(previous.speed == 0.0 ? 1.0 : previous.speed));
-                line(event, reel(previous), channel, "C", 0, srcTc(previous, pIn), srcTc(previous, pIn), recTc(item.start - pendingOverlap), recTc(item.start - pendingOverlap));
-                const qint64 headIn = qRound64((item.sourceIn - pendingOverlap) * a);
-                line(event, reel(item), channel, "D", pendingOverlap, srcTc(item, qMax<qint64>(0, headIn)), srcTc(item, srcOut), recTc(item.start - pendingOverlap), recTc(item.start + item.duration));
-            } else {
-                // A cut runs to where its dissolve (if any) begins; the dissolve event carries the rest.
-                line(event, reel(item), channel, "C", 0, srcTc(item, srcIn), srcTc(item, qRound64((item.sourceIn + item.duration - item.transitionOut) * a)), recTc(item.start), recTc(item.start + item.duration - item.transitionOut));
+            const bool syncedAudio = v == 0 && matchA1(item);
+            const QString channel = item.audioOnly ? QStringLiteral("AA")
+                : (syncedAudio || (!item.videoOnly && item.kind != Item::Gap)) ? QStringLiteral("AA/V")
+                : QStringLiteral("V");
+            writeEvent(item, channel, pendingOverlap, previous);
+        }
+    }
+    for (int ai = 0; ai < audio.size(); ++ai) {
+        const Track &track = audio.at(ai);
+        bool wroteHeader = false;
+        int pendingOverlap = 0; Item previous;
+        for (int idx = 0; idx < track.items.size(); ++idx) {
+            if (ai == 0 && a1Used.at(idx)) {
+                pendingOverlap = 0;
+                continue;
             }
-            if (item.kind == Item::Clip && !item.path.isEmpty()) s << "* FROM CLIP NAME: " << item.name << "\n* SOURCE FILE: " << item.path << "\n";
-            if (!qFuzzyCompare(a, 1.0) || item.speed < 0) s << "M2   " << reel(item) << "  " << QString::number(item.speed * fps, 'f', 1) << "  " << srcTc(item, srcIn) << "\n";
-            if (!item.enabled) s << "* DISABLED\n";
-            for (const Marker &m : item.markers) s << "* MARKER " << timecode(m.frame, fps) << " " << m.text << "\n";
-            pendingOverlap = item.transitionOut;
-            previous = item;
+            const Item &item = track.items.at(idx);
+            if (item.kind == Item::Gap && pendingOverlap == 0) continue;
+            if (!wroteHeader) {
+                if (event > 0) s << "\n";
+                s << "* A" << (ai + 1) << " " << track.name << "\n";
+                wroteHeader = true;
+            }
+            writeEvent(item, QStringLiteral("AA"), pendingOverlap, previous);
         }
     }
     if (!doc.markers.isEmpty()) { s << "\n"; for (const Marker &m : doc.markers) s << "* LOC: " << recTc(m.frame) << " " << (m.type.isEmpty() ? QStringLiteral("standard") : m.type) << " " << m.text << "\n"; }
@@ -587,9 +669,12 @@ bool readEdl(const QString &text, Document *doc, QString *error, int fpsNum, int
     Track video; video.kind = Track::Video; video.name = QStringLiteral("V1");
     Track audio; audio.kind = Track::Audio; audio.name = QStringLiteral("A1");
     QList<Track> moreVideo;            // "* V2 name" blocks, our own convention
+    QList<Track> moreAudio;            // "* A2 name" blocks, our own convention
     QString lastEvent; Item *last = nullptr;
-    QList<Item> items; QList<bool> hasAudio; QList<int> trackOf; int currentTrack = 0;
+    QList<Item> items; QList<bool> hasAudio; QList<int> videoTrackOf; QList<int> audioTrackOf;
+    int currentVideoTrack = 0, currentAudioTrack = 0, lastTransition = 0;
     static const QRegularExpression trackLine(QStringLiteral("^\\*\\s+V(\\d+)\\s*(.*)$"));
+    static const QRegularExpression audioTrackLine(QStringLiteral("^\\*\\s+A(\\d+)\\s*(.*)$"));
     for (const QString &raw : text.split(QLatin1Char('\n'))) {
         const QString line = raw.trimmed();
         if (line.isEmpty()) continue;
@@ -597,7 +682,19 @@ bool readEdl(const QString &text, Document *doc, QString *error, int fpsNum, int
         if (line.startsWith(QStringLiteral("FCM:"), Qt::CaseInsensitive)) { drop = line.contains(QStringLiteral("DROP"), Qt::CaseInsensitive) && !line.contains(QStringLiteral("NON")); if (drop && qAbs(fps - 59.94) >= 0.01) { doc->fpsNum = 30000; doc->fpsDen = 1001; fps = doc->fps(); } continue; }
         if (const auto tl = trackLine.match(line); tl.hasMatch() && tl.captured(1).toInt() >= 2) {
             Track t; t.kind = Track::Video; t.name = tl.captured(2).trimmed().isEmpty() ? QStringLiteral("V%1").arg(tl.captured(1)) : tl.captured(2).trimmed();
-            moreVideo.append(t); currentTrack = moreVideo.size(); continue;
+            moreVideo.append(t); currentVideoTrack = moreVideo.size(); continue;
+        }
+        if (const auto al = audioTrackLine.match(line); al.hasMatch() && al.captured(1).toInt() >= 1) {
+            const int num = al.captured(1).toInt();
+            const QString tname = al.captured(2).trimmed();
+            if (num == 1) {
+                if (!tname.isEmpty()) audio.name = tname;
+                currentAudioTrack = 0;
+            } else {
+                Track t; t.kind = Track::Audio; t.name = tname.isEmpty() ? QStringLiteral("A%1").arg(num) : tname;
+                moreAudio.append(t); currentAudioTrack = moreAudio.size();
+            }
+            continue;
         }
         if (line.startsWith(QStringLiteral("* FROM CLIP NAME:"), Qt::CaseInsensitive) && !items.isEmpty()) { items.last().name = line.mid(17).trimmed(); continue; }
         if (line.startsWith(QStringLiteral("* SOURCE FILE:"), Qt::CaseInsensitive) && !items.isEmpty()) { items.last().path = line.mid(14).trimmed(); continue; }
@@ -614,7 +711,15 @@ bool readEdl(const QString &text, Document *doc, QString *error, int fpsNum, int
         }
         if (line.startsWith(QStringLiteral("M2"), Qt::CaseInsensitive) && !items.isEmpty()) {
             const QStringList parts = line.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
-            if (parts.size() >= 3) { const double rate = parts.at(2).toDouble(); if (std::isfinite(rate) && rate != 0.0) items.last().speed = rate / fps; }
+            if (parts.size() >= 3) {
+                const double rate = parts.at(2).toDouble();
+                if (std::isfinite(rate) && rate != 0.0) {
+                    const double speed = rate / fps;
+                    items.last().speed = speed;
+                    const qint64 rawSrcIn = items.last().sourceIn - lastTransition;
+                    items.last().sourceIn = int(qRound64(rawSrcIn / qAbs(speed))) + lastTransition;
+                }
+            }
             continue;
         }
         if (line.startsWith(QLatin1Char('*'))) continue;
@@ -627,7 +732,7 @@ bool readEdl(const QString &text, Document *doc, QString *error, int fpsNum, int
         if (items.isEmpty() && recIn > 0 && doc->startTimecodeFrames == 0 && recIn >= 3600 * qCeil(fps - 0.001) / 2) doc->startTimecodeFrames = recIn; // 01:00:00:00-style record start
         if (kind == QStringLiteral("D") || kind == QStringLiteral("W")) {
             // Incoming side of a two-line event: the previous item (same event) is the outgoing hold line.
-            if (ev == lastEvent && last && last->duration == 0) { items.removeLast(); hasAudio.removeLast(); trackOf.removeLast(); }
+            if (ev == lastEvent && last && last->duration == 0) { items.removeLast(); hasAudio.removeLast(); videoTrackOf.removeLast(); audioTrackOf.removeLast(); }
             if (!items.isEmpty() && transition > 0) {
                 Item &outgoing = items.last();
                 outgoing.duration += transition;           // the mix region belongs to the outgoing side
@@ -636,30 +741,36 @@ bool readEdl(const QString &text, Document *doc, QString *error, int fpsNum, int
             Item item; item.kind = reel.compare(QStringLiteral("BL"), Qt::CaseInsensitive) == 0 ? Item::Gap : Item::Clip;
             item.name = reel; item.start = int(onTimeline(recIn) + transition); item.duration = int(onTimeline(recOut) - onTimeline(recIn) - transition);
             item.sourceIn = int(srcIn + transition); item.sourceTimecodeFrames = 0;
-            item.audioOnly = channel == QStringLiteral("AA") || channel.startsWith(QLatin1Char('A')) && !channel.contains(QLatin1Char('V'));
+            item.audioOnly = channel == QStringLiteral("AA") || (channel.startsWith(QLatin1Char('A')) && !channel.contains(QLatin1Char('V')));
             item.videoOnly = channel == QStringLiteral("V");
-            items.append(item); hasAudio.append(channel.contains(QLatin1Char('A'))); trackOf.append(currentTrack);
+            items.append(item); hasAudio.append(channel.contains(QLatin1Char('A'))); videoTrackOf.append(currentVideoTrack); audioTrackOf.append(currentAudioTrack);
+            lastTransition = transition;
         } else {
             Item item; item.kind = reel.compare(QStringLiteral("BL"), Qt::CaseInsensitive) == 0 ? Item::Gap : Item::Clip;
             item.name = reel; item.start = int(onTimeline(recIn)); item.duration = int(onTimeline(recOut) - onTimeline(recIn));
             item.sourceIn = int(srcIn); item.sourceTimecodeFrames = 0;
             item.audioOnly = channel == QStringLiteral("AA") || (channel.startsWith(QLatin1Char('A')) && !channel.contains(QLatin1Char('V')));
             item.videoOnly = channel == QStringLiteral("V");
-            items.append(item); hasAudio.append(channel.contains(QLatin1Char('A'))); trackOf.append(currentTrack);
+            items.append(item); hasAudio.append(channel.contains(QLatin1Char('A'))); videoTrackOf.append(currentVideoTrack); audioTrackOf.append(currentAudioTrack);
+            lastTransition = 0;
         }
         lastEvent = ev; last = &items.last();
     }
     if (items.isEmpty()) { if (error) *error = QStringLiteral("No edit events found in the EDL."); return false; }
     // Zero-length hold lines that never got an incoming side are noise.
-    for (int i = items.size() - 1; i >= 0; --i) if (items.at(i).duration <= 0 || items.at(i).kind == Item::Gap) { items.removeAt(i); hasAudio.removeAt(i); trackOf.removeAt(i); }
+    for (int i = items.size() - 1; i >= 0; --i) if (items.at(i).duration <= 0 || items.at(i).kind == Item::Gap) { items.removeAt(i); hasAudio.removeAt(i); videoTrackOf.removeAt(i); audioTrackOf.removeAt(i); }
     for (int i = 0; i < items.size(); ++i) {
         const Item &item = items.at(i);
-        Track &target = trackOf.at(i) == 0 ? video : moreVideo[trackOf.at(i) - 1];
-        if (item.audioOnly) { audio.items.append(item); continue; }
-        target.items.append(item);
-        if (hasAudio.at(i) && !item.videoOnly && trackOf.at(i) == 0) audio.items.append(item);
+        if (item.audioOnly) {
+            Track &aTarget = audioTrackOf.at(i) == 0 ? audio : moreAudio[audioTrackOf.at(i) - 1];
+            aTarget.items.append(item);
+            continue;
+        }
+        Track &vTarget = videoTrackOf.at(i) == 0 ? video : moreVideo[videoTrackOf.at(i) - 1];
+        vTarget.items.append(item);
+        if (hasAudio.at(i) && !item.videoOnly && videoTrackOf.at(i) == 0) audio.items.append(item);
     }
-    doc->tracks = QList<Track>{video} + moreVideo + QList<Track>{audio};
+    doc->tracks = QList<Track>{video} + moreVideo + QList<Track>{audio} + moreAudio;
     return true;
 }
 
@@ -709,16 +820,28 @@ QString writeFcpxml(const Document &doc, QString *error) {
     x.writeAttribute(QStringLiteral("frameDuration"), frameDuration);
     x.writeAttribute(QStringLiteral("width"), QString::number(doc.width)); x.writeAttribute(QStringLiteral("height"), QString::number(doc.height));
     x.writeEndElement();
-    QStringList assetIds; QList<Item> assets;
+    struct AssetInfo { Item sample; bool hasVideo = false; bool hasAudio = false; };
+    QHash<QString, int> assetIndex;
+    QList<AssetInfo> assets;
     auto assetId = [&](const Item &i) {
-        const int at = assetIds.indexOf(i.path);
-        if (at >= 0) return QStringLiteral("r%1").arg(at + 2);
-        assetIds.append(i.path); assets.append(i);
-        return QStringLiteral("r%1").arg(assetIds.size() + 1);
+        const auto it = assetIndex.constFind(i.path);
+        if (it != assetIndex.constEnd()) {
+            AssetInfo &info = assets[it.value()];
+            if (!i.audioOnly) info.hasVideo = true;
+            if (!i.videoOnly) info.hasAudio = true;
+            if (info.sample.sourceLength <= 0 && i.sourceLength > 0) info.sample.sourceLength = i.sourceLength;
+            if (info.sample.sourceTimecodeFrames < 0 && i.sourceTimecodeFrames >= 0) info.sample.sourceTimecodeFrames = i.sourceTimecodeFrames;
+            return QStringLiteral("r%1").arg(it.value() + 2);
+        }
+        const int idx = assets.size();
+        assetIndex.insert(i.path, idx);
+        assets.append({i, !i.audioOnly, !i.videoOnly});
+        return QStringLiteral("r%1").arg(idx + 2);
     };
     for (const Track &t : doc.tracks) for (const Item &i : t.items) if (i.kind == Item::Clip && !i.path.isEmpty()) assetId(i);
     for (int n = 0; n < assets.size(); ++n) {
-        const Item &i = assets.at(n);
+        const AssetInfo &info = assets.at(n);
+        const Item &i = info.sample;
         x.writeStartElement(QStringLiteral("asset"));
         x.writeAttribute(QStringLiteral("id"), QStringLiteral("r%1").arg(n + 2));
         x.writeAttribute(QStringLiteral("name"), i.name.isEmpty() ? QFileInfo(i.path).fileName() : i.name);
@@ -726,8 +849,8 @@ QString writeFcpxml(const Document &doc, QString *error) {
             ? rationalPosition(i.sourceTimecodeSeconds * doc.fps(), doc.fpsNum, doc.fpsDen)
             : rational(qMax<qint64>(0, i.sourceTimecodeFrames), doc.fpsNum, doc.fpsDen));
         if (i.sourceLength > 0) x.writeAttribute(QStringLiteral("duration"), rational(i.sourceLength, doc.fpsNum, doc.fpsDen));
-        x.writeAttribute(QStringLiteral("hasVideo"), i.audioOnly ? QStringLiteral("0") : QStringLiteral("1"));
-        x.writeAttribute(QStringLiteral("hasAudio"), i.videoOnly ? QStringLiteral("0") : QStringLiteral("1"));
+        x.writeAttribute(QStringLiteral("hasVideo"), info.hasVideo ? QStringLiteral("1") : QStringLiteral("0"));
+        x.writeAttribute(QStringLiteral("hasAudio"), info.hasAudio ? QStringLiteral("1") : QStringLiteral("0"));
         x.writeAttribute(QStringLiteral("format"), QStringLiteral("r1"));
         x.writeStartElement(QStringLiteral("media-rep")); x.writeAttribute(QStringLiteral("kind"), QStringLiteral("original-media"));
         x.writeAttribute(QStringLiteral("src"), QUrl::fromLocalFile(i.path).toString()); x.writeEndElement();
@@ -830,12 +953,24 @@ QString writeFcpxml(const Document &doc, QString *error) {
     // first spine element via a trailing sibling gap.
     QList<QPair<Item, int>> connected;
     for (int v = 1; v < video.size(); ++v) for (const Item &i : video.at(v).items) if (i.kind == Item::Clip) connected.append({i, v});
+    QHash<QString, QList<const Item *>> videoByPath;
+    for (const Track &vt : std::as_const(video))
+        for (const Item &vi : vt.items)
+            if (vi.kind == Item::Clip && !vi.videoOnly)
+                videoByPath[vi.path].append(&vi);
     int audioLane = 0;
     for (const Track &a : audio) { --audioLane; for (const Item &i : a.items) {
         bool mirrored = false;
-        for (const Track &vt : video) for (const Item &vi : vt.items)
-            if (vi.path == i.path && vi.start == i.start && vi.duration == i.duration
-                && vi.sourceIn == i.sourceIn && vi.speed == i.speed && !vi.videoOnly) mirrored = true;
+        if (const auto it = videoByPath.constFind(i.path); it != videoByPath.constEnd()) {
+            for (const Item *vip : it.value()) {
+                const Item &vi = *vip;
+                if (vi.start == i.start && vi.duration == i.duration
+                    && vi.sourceIn == i.sourceIn && vi.speed == i.speed) {
+                    mirrored = true;
+                    break;
+                }
+            }
+        }
         if (!mirrored) { Item copy = i; copy.audioOnly = true; connected.append({copy, audioLane}); }
     } }
     if (!connected.isEmpty()) {
@@ -1131,7 +1266,9 @@ bool readFcpxml(const QString &xml, Document *result, QString *error) {
     Track a1; a1.kind = Track::Audio; a1.name = QStringLiteral("A1");
     for (const Item &i : spineTrack.items) if (i.kind == Item::Clip && !i.videoOnly && !i.path.isEmpty()) a1.items.append(i);
     if (!a1.items.isEmpty()) audio.append(a1);
-    for (int lane : laneNumbers) if (lane < 0) audio.append(lanes.value(lane));
+    // Negative audio lanes order downward from the spine (-1, -2, -3 -> A1, A2, A3).
+    for (int idx = laneNumbers.size() - 1; idx >= 0; --idx)
+        if (laneNumbers.at(idx) < 0) audio.append(lanes.value(laneNumbers.at(idx)));
     doc->tracks = video + audio;
     *result = std::move(document);
     return true;
@@ -1184,6 +1321,17 @@ QString writeXmeml(const Document &doc, QString *error) {
     x.writeTextElement(QStringLiteral("displayformat"), QStringLiteral("NDF"));
     x.writeEndElement();
     x.writeStartElement(QStringLiteral("media"));
+    // Aggregate media stream flags across all tracks so a file referenced by
+    // detached videoOnly/audioOnly clips still declares both video and audio.
+    QHash<QString, QPair<bool, bool>> fileMedia;
+    for (const Track &t : doc.tracks) {
+        for (const Item &i : t.items) {
+            if (i.kind != Item::Clip || i.path.isEmpty()) continue;
+            auto &flags = fileMedia[i.path];
+            if (!i.audioOnly) flags.first = true;
+            if (!i.videoOnly) flags.second = true;
+        }
+    }
     QHash<QString, int> fileIds; int clipCounter = 0;
     auto writeClip = [&](const Item &i, bool audioTrack, int trackIndex, int clipIndex, int linkedTrack, int linkedClip) {
         const double a = qAbs(i.speed == 0.0 ? 1.0 : i.speed);
@@ -1211,14 +1359,16 @@ QString writeXmeml(const Document &doc, QString *error) {
                 x.writeTextElement(QStringLiteral("string"), timecode(qMax<qint64>(0, i.sourceTimecodeFrames), fps));
                 x.writeTextElement(QStringLiteral("frame"), QString::number(qMax<qint64>(0, i.sourceTimecodeFrames)));
                 x.writeTextElement(QStringLiteral("displayformat"), QStringLiteral("NDF")); x.writeEndElement();
+                const auto mediaFlags = fileMedia.value(i.path, {!i.audioOnly, !i.videoOnly});
                 x.writeStartElement(QStringLiteral("media"));
-                if (!i.audioOnly) { x.writeStartElement(QStringLiteral("video")); x.writeStartElement(QStringLiteral("samplecharacteristics")); x.writeTextElement(QStringLiteral("width"), QString::number(doc.width)); x.writeTextElement(QStringLiteral("height"), QString::number(doc.height)); x.writeEndElement(); x.writeEndElement(); }
-                if (!i.videoOnly) { x.writeStartElement(QStringLiteral("audio")); x.writeTextElement(QStringLiteral("channelcount"), QStringLiteral("2")); x.writeEndElement(); }
+                if (mediaFlags.first) { x.writeStartElement(QStringLiteral("video")); x.writeStartElement(QStringLiteral("samplecharacteristics")); x.writeTextElement(QStringLiteral("width"), QString::number(doc.width)); x.writeTextElement(QStringLiteral("height"), QString::number(doc.height)); x.writeEndElement(); x.writeEndElement(); }
+                if (mediaFlags.second) { x.writeStartElement(QStringLiteral("audio")); x.writeTextElement(QStringLiteral("channelcount"), QStringLiteral("2")); x.writeEndElement(); }
                 x.writeEndElement();
             }
             x.writeEndElement();
         }
         if (audioTrack) { x.writeStartElement(QStringLiteral("sourcetrack")); x.writeTextElement(QStringLiteral("mediatype"), QStringLiteral("audio")); x.writeTextElement(QStringLiteral("trackindex"), QStringLiteral("1")); x.writeEndElement(); }
+        else if (i.videoOnly) { x.writeStartElement(QStringLiteral("sourcetrack")); x.writeTextElement(QStringLiteral("mediatype"), QStringLiteral("video")); x.writeTextElement(QStringLiteral("trackindex"), QStringLiteral("1")); x.writeEndElement(); }
         if (!qFuzzyCompare(a, 1.0) || i.speed < 0) {
             x.writeStartElement(QStringLiteral("filter")); x.writeStartElement(QStringLiteral("effect"));
             x.writeTextElement(QStringLiteral("name"), QStringLiteral("Time Remap")); x.writeTextElement(QStringLiteral("effectid"), QStringLiteral("timeremap"));
@@ -1245,22 +1395,58 @@ QString writeXmeml(const Document &doc, QString *error) {
         }
         x.writeEndElement();
     };
-    auto writeTransition = [&](const Item &i) {
+    auto writeTransition = [&](const Item &i, bool audioTrack) {
         x.writeStartElement(QStringLiteral("transitionitem"));
         rateElement(x, tb);
         x.writeTextElement(QStringLiteral("start"), QString::number(i.start + i.duration - i.transitionOut));
         x.writeTextElement(QStringLiteral("end"), QString::number(i.start + i.duration));
         x.writeTextElement(QStringLiteral("alignment"), QStringLiteral("center"));
-        x.writeStartElement(QStringLiteral("effect")); x.writeTextElement(QStringLiteral("name"), QStringLiteral("Cross Dissolve"));
-        x.writeTextElement(QStringLiteral("effectid"), QStringLiteral("Cross Dissolve")); x.writeTextElement(QStringLiteral("effecttype"), QStringLiteral("transition"));
-        x.writeTextElement(QStringLiteral("mediatype"), QStringLiteral("video")); x.writeEndElement();
+        x.writeStartElement(QStringLiteral("effect"));
+        x.writeTextElement(QStringLiteral("name"), audioTrack ? QStringLiteral("Cross Fade") : QStringLiteral("Cross Dissolve"));
+        x.writeTextElement(QStringLiteral("effectid"), audioTrack ? QStringLiteral("Cross Fade") : QStringLiteral("Cross Dissolve"));
+        x.writeTextElement(QStringLiteral("effecttype"), QStringLiteral("transition"));
+        x.writeTextElement(QStringLiteral("mediatype"), audioTrack ? QStringLiteral("audio") : QStringLiteral("video"));
+        x.writeEndElement();
         x.writeEndElement();
     };
-    // Audio items that mirror a video item link to it (same file, start, length).
-    auto mirrorOf = [&](const Item &a, int *vTrack, int *vClip) {
-        for (int t = 0; t < video.size(); ++t) for (int c = 0; c < video.at(t).items.size(); ++c) {
+    // Index V/A clips for O(1) <link> matching by link id or (path, start, duration),
+    // including detached-audio timelines where video clips carry videoOnly == true.
+    struct ClipRef { int track, clip, start, duration; };
+    QHash<QString, QPair<int, int>> videoByLink, audioByLink;
+    QHash<QString, QList<ClipRef>> videoByPath, audioByPath;
+    for (int t = 0; t < video.size(); ++t) {
+        for (int c = 0; c < video.at(t).items.size(); ++c) {
             const Item &v = video.at(t).items.at(c);
-            if (v.kind == Item::Clip && v.path == a.path && v.start == a.start && v.duration == a.duration && !v.videoOnly) { *vTrack = t + 1; *vClip = c + 1; return true; }
+            if (v.kind == Item::Gap) continue;
+            const QString link = v.extras.value(QStringLiteral("link")).toString();
+            if (!link.isEmpty() && !videoByLink.contains(link)) videoByLink.insert(link, {t + 1, c + 1});
+            if (!v.path.isEmpty()) videoByPath[v.path].append({t + 1, c + 1, v.start, v.duration});
+        }
+    }
+    for (int t = 0; t < audio.size(); ++t) {
+        for (int c = 0; c < audio.at(t).items.size(); ++c) {
+            const Item &a = audio.at(t).items.at(c);
+            if (a.kind == Item::Gap || a.path.isEmpty()) continue;
+            const QString link = a.extras.value(QStringLiteral("link")).toString();
+            if (!link.isEmpty() && !audioByLink.contains(link)) audioByLink.insert(link, {t + 1, c + 1});
+            audioByPath[a.path].append({t + 1, c + 1, a.start, a.duration});
+        }
+    }
+    auto findMate = [](const Item &i, const QHash<QString, QPair<int, int>> &byLink,
+                       const QHash<QString, QList<ClipRef>> &byPath, int *mateTrack, int *mateClip) {
+        const QString link = i.extras.value(QStringLiteral("link")).toString();
+        if (!link.isEmpty()) {
+            if (const auto it = byLink.constFind(link); it != byLink.constEnd()) {
+                *mateTrack = it.value().first; *mateClip = it.value().second; return true;
+            }
+        }
+        if (i.path.isEmpty()) return false;
+        if (const auto it = byPath.constFind(i.path); it != byPath.constEnd()) {
+            for (const ClipRef &r : it.value()) {
+                if (r.start == i.start && r.duration == i.duration) {
+                    *mateTrack = r.track; *mateClip = r.clip; return true;
+                }
+            }
         }
         return false;
     };
@@ -1274,12 +1460,9 @@ QString writeXmeml(const Document &doc, QString *error) {
             const Item &i = video.at(t).items.at(c);
             if (i.kind == Item::Gap) continue;
             int aTrack = 0, aClip = 0;
-            for (int at = 0; at < audio.size() && !aTrack; ++at) for (int ac = 0; ac < audio.at(at).items.size(); ++ac) {
-                const Item &a = audio.at(at).items.at(ac);
-                if (a.path == i.path && a.start == i.start && a.duration == i.duration && !i.videoOnly) { aTrack = at + 1; aClip = ac + 1; break; }
-            }
+            findMate(i, audioByLink, audioByPath, &aTrack, &aClip);
             writeClip(i, false, t + 1, c + 1, aTrack, aClip);
-            if (i.transitionOut > 0 && c + 1 < video.at(t).items.size()) writeTransition(i);
+            if (i.transitionOut > 0 && c + 1 < video.at(t).items.size()) writeTransition(i, false);
         }
         x.writeTextElement(QStringLiteral("enabled"), video.at(t).disabled ? QStringLiteral("FALSE") : QStringLiteral("TRUE"));
         x.writeTextElement(QStringLiteral("locked"), video.at(t).locked ? QStringLiteral("TRUE") : QStringLiteral("FALSE"));
@@ -1292,9 +1475,10 @@ QString writeXmeml(const Document &doc, QString *error) {
         for (int c = 0; c < audio.at(t).items.size(); ++c) {
             const Item &i = audio.at(t).items.at(c);
             if (i.kind == Item::Gap || i.path.isEmpty()) continue;
-            int vTrack = 0, vClip = 0; mirrorOf(i, &vTrack, &vClip);
+            int vTrack = 0, vClip = 0;
+            findMate(i, videoByLink, videoByPath, &vTrack, &vClip);
             writeClip(i, true, t + 1, c + 1, vTrack, vClip);
-            if (i.transitionOut > 0 && c + 1 < audio.at(t).items.size()) writeTransition(i);
+            if (i.transitionOut > 0 && c + 1 < audio.at(t).items.size()) writeTransition(i, true);
         }
         x.writeTextElement(QStringLiteral("enabled"), audio.at(t).disabled ? QStringLiteral("FALSE") : QStringLiteral("TRUE"));
         x.writeTextElement(QStringLiteral("locked"), audio.at(t).locked ? QStringLiteral("TRUE") : QStringLiteral("FALSE"));
@@ -1362,18 +1546,38 @@ bool readXmeml(const QString &xml, Document *doc, QString *error) {
             track.disabled = text(t, QStringLiteral("enabled")).compare(QStringLiteral("FALSE"), Qt::CaseInsensitive) == 0;
             track.locked = text(t, QStringLiteral("locked")).compare(QStringLiteral("TRUE"), Qt::CaseInsensitive) == 0;
             int pendingTransition = 0;
-            for (const Node &c : t.children) {
+            int pendingTransStart = -1, pendingTransEnd = -1;
+            QString pendingTransAlign;
+            for (int ci = 0; ci < t.children.size(); ++ci) {
+                const Node &c = t.children.at(ci);
                 if (c.tag == QStringLiteral("transitionitem")) {
-                    pendingTransition = text(c, QStringLiteral("end"), QStringLiteral("0")).toInt() - text(c, QStringLiteral("start"), QStringLiteral("0")).toInt();
-                    if (!track.items.isEmpty()) track.items.last().transitionOut = qMax(0, pendingTransition);
+                    pendingTransStart = text(c, QStringLiteral("start"), QStringLiteral("0")).toInt();
+                    pendingTransEnd = text(c, QStringLiteral("end"), QStringLiteral("0")).toInt();
+                    pendingTransAlign = text(c, QStringLiteral("alignment"), QStringLiteral("center")).toLower();
+                    pendingTransition = qMax(0, pendingTransEnd - pendingTransStart);
                     continue;
                 }
                 if (c.tag != QStringLiteral("clipitem")) continue;
                 Item item;
                 item.name = text(c, QStringLiteral("name"));
                 item.enabled = text(c, QStringLiteral("enabled"), QStringLiteral("TRUE")).compare(QStringLiteral("FALSE"), Qt::CaseInsensitive) != 0;
-                const int start = text(c, QStringLiteral("start"), QStringLiteral("0")).toInt(), end = text(c, QStringLiteral("end"), QStringLiteral("0")).toInt();
-                int in = text(c, QStringLiteral("in"), QStringLiteral("0")).toInt();
+                int start = text(c, QStringLiteral("start"), QStringLiteral("0")).toInt();
+                int end = text(c, QStringLiteral("end"), QStringLiteral("0")).toInt();
+                const int in = text(c, QStringLiteral("in"), QStringLiteral("0")).toInt();
+                const int out = text(c, QStringLiteral("out"), QStringLiteral("-1")).toInt();
+                // Standard XMEML writes <end>-1</end> on a clip abutting a
+                // following <transitionitem>; derive its end from the transition.
+                if (end < 0) {
+                    for (int ni = ci + 1; ni < t.children.size(); ++ni) {
+                        const Node &next = t.children.at(ni);
+                        if (next.tag == QStringLiteral("transitionitem")) {
+                            end = text(next, QStringLiteral("end"), QStringLiteral("0")).toInt();
+                            break;
+                        }
+                        if (next.tag == QStringLiteral("clipitem"))
+                            break;
+                    }
+                }
                 if (const Node *f = child(c, QStringLiteral("file"))) {
                     QVariantMap info = files.value(f->id);
                     if (const Node *url = child(*f, QStringLiteral("pathurl"))) {
@@ -1384,10 +1588,15 @@ bool readXmeml(const QString &xml, Document *doc, QString *error) {
                         files.insert(f->id, info);
                     }
                     item.path = info.value(QStringLiteral("path")).toString();
-                    item.sourceTimecodeFrames = info.value(QStringLiteral("timecode"), 0).toLongLong();
+                    item.sourceTimecodeFrames = info.value(QStringLiteral("timecode"), -1).toLongLong();
                     item.sourceLength = info.value(QStringLiteral("duration")).toInt();
                     if (info.contains(QStringLiteral("hasAudio")) && !info.value(QStringLiteral("hasAudio")).toBool()) item.videoOnly = true;
                     if (info.contains(QStringLiteral("hasVideo")) && !info.value(QStringLiteral("hasVideo")).toBool()) item.audioOnly = true;
+                }
+                if (kind == Track::Video) {
+                    if (const Node *st = child(c, QStringLiteral("sourcetrack")))
+                        if (text(*st, QStringLiteral("mediatype")).compare(QStringLiteral("video"), Qt::CaseInsensitive) == 0)
+                            item.videoOnly = true;
                 }
                 double speed = 1.0;
                 for (const Node &f : c.children) if (f.tag == QStringLiteral("filter")) if (const Node *e = child(f, QStringLiteral("effect")))
@@ -1402,17 +1611,47 @@ bool readXmeml(const QString &xml, Document *doc, QString *error) {
                     }
                 item.speed = speed;
                 const double a = qAbs(speed);
+                int inShift = 0;
+                if (start < 0 && pendingTransStart >= 0 && pendingTransEnd >= pendingTransStart) {
+                    if (track.items.isEmpty()) {
+                        // Leading fade-in transition with no outgoing clip.
+                        start = pendingTransStart;
+                    } else {
+                        // Incoming clip after a transition: visible range begins
+                        // at pendingTransEnd while the outgoing clip owns the mix.
+                        track.items.last().transitionOut = pendingTransition;
+                        const int impliedStart = out > in ? end - int(qRound64((out - in) / a)) : -1;
+                        if (impliedStart >= pendingTransStart && impliedStart <= pendingTransEnd) {
+                            inShift = pendingTransEnd - impliedStart;
+                        } else {
+                            const int cut = pendingTransAlign == QStringLiteral("start") ? pendingTransStart
+                                : pendingTransAlign == QStringLiteral("end") ? pendingTransEnd
+                                : (pendingTransStart + pendingTransEnd) / 2;
+                            inShift = pendingTransEnd - cut;
+                        }
+                        start = pendingTransEnd;
+                    }
+                    pendingTransition = 0;
+                    pendingTransStart = -1;
+                    pendingTransEnd = -1;
+                } else if (start < 0) {
+                    start = 0;
+                }
                 item.start = start; item.duration = end - start;
-                item.sourceIn = int(qRound64(in / a));
+                item.sourceIn = int(qRound64(in / a)) + inShift;
                 for (const Node &m : c.children) if (m.tag == QStringLiteral("marker"))
                     item.markers.append({int(qRound64(text(m, QStringLiteral("in"), QStringLiteral("0")).toInt() / a)), text(m, QStringLiteral("name")), text(m, QStringLiteral("comment"))});
                 if (pendingTransition > 0 && !track.items.isEmpty()) {
-                    // Overlapping neighbours: the incoming clip's visible range starts where the outgoing one ends.
-                    const Item &prev = track.items.last();
+                    // Overlapping or abutting neighbours with explicit bounds:
+                    // outgoing owns the mix, incoming starts where outgoing ends.
+                    Item &prev = track.items.last();
+                    prev.transitionOut = pendingTransition;
                     const int overlap = qMax(0, prev.start + prev.duration - item.start);
-                    if (overlap > 0) { item.start += overlap; item.duration -= overlap; item.sourceIn += overlap; track.items.last().transitionOut = overlap; }
-                    pendingTransition = 0;
+                    if (overlap > 0) { item.start += overlap; item.duration -= overlap; item.sourceIn += overlap; prev.transitionOut = overlap; }
                 }
+                pendingTransition = 0;
+                pendingTransStart = -1;
+                pendingTransEnd = -1;
                 if (item.path.isEmpty() && item.name.isEmpty()) continue;
                 if (item.path.isEmpty()) { item.generator = QStringLiteral("title"); item.extras.insert(QStringLiteral("title"), item.name); }
                 if (item.duration > 0) track.items.append(item);

@@ -191,6 +191,23 @@ bool Timeline::removeRangePlain(int start, int end) {
     const QVariantList before = entries();
     QVariantList result;
     int carryGap = 0; // empty space a removed clip leaves to the next one
+    int lastV1 = -1;
+    auto clearMixOut = [](QVariantMap &m) {
+        m.insert(ClipKey::mixOut, 0);
+        m.remove(ClipKey::mixStyle);
+        m.remove(ClipKey::mixAlign);
+        m.remove(ClipKey::mixExtA);
+        m.remove(ClipKey::mixExtB);
+    };
+    auto clearPrevMixOut = [&] {
+        if (lastV1 < 0)
+            return;
+        QVariantMap prev = result.at(lastV1).toMap();
+        if (prev.value(ClipKey::mixOut).toInt() < 1)
+            return;
+        clearMixOut(prev);
+        result[lastV1] = std::move(prev);
+    };
     for (const QVariant &v : before) {
         QVariantMap map = v.toMap();
         const int clipStart = map.value(ClipKey::start).toInt();
@@ -206,7 +223,7 @@ bool Timeline::removeRangePlain(int start, int end) {
             const Track &lane = m_tracks[size_t(map.value(ClipKey::lane).toInt())];
             if (clipStart > end && !lane.locked && lane.autoSelect && !moveEntryStart(map, clipStart - span, *m_profile))
                 return false;
-            result.append(map);
+            result.append(std::move(map));
             continue;
         }
 
@@ -228,10 +245,14 @@ bool Timeline::removeRangePlain(int start, int end) {
                 return false;
         }
         if (clipEnd < start || clipStart > end) {
-            result.append(map); // untouched (starts are derived on rebuild)
+            lastV1 = result.size();
+            result.append(std::move(map)); // untouched (starts are derived on rebuild)
             continue;
         }
         if (clipStart >= start && clipEnd <= end) {
+            // The clip after a dissolve went away: clear the preceding clip's
+            // mixOut so it never dissolves into whatever now follows.
+            clearPrevMixOut();
             carryGap = map.value(ClipKey::gapBefore).toInt();
             continue; // fully inside — gone; what is left of its space stays
         }
@@ -246,31 +267,59 @@ bool Timeline::removeRangePlain(int start, int end) {
         const int mixIn = map.value(ClipKey::mixIn).toInt();
         if (clipStart < start && clipEnd > end) {
             // The range sits inside this one clip — split around it.
+            const int headLen = start - clipStart;
+            const int tailOffset = end - clipStart + 1;
             QVariantMap head = map;
-            head.insert(ClipKey::out,
-                        in + mixIn + (start - clipStart) - 1);
+            head.insert(ClipKey::out, in + mixIn + headLen - 1);
+            head.insert(ClipKey::frames, headLen);
             head.insert(ClipKey::fadeOut, 0);
-            head.insert(ClipKey::mixOut, 0);
-            result.append(head);
-            QVariantMap tail = map;
-            tail.insert(ClipKey::in,
-                        in + mixIn + (end - clipStart) + 1);
+            clearMixOut(head);
+            QVariantMap tail = std::move(map);
+            tail.insert(ClipKey::in, in + mixIn + tailOffset);
+            tail.insert(ClipKey::frames, clipEnd - end);
             tail.insert(ClipKey::fadeIn, 0);
             tail.insert(ClipKey::mixIn, 0); // no seam behind it now
             tail.insert(ClipKey::gapBefore, 0); // it follows its own head
-            rebaseEntryKeys(tail, end - clipStart + 1);
-            result.append(tail);
+            tail.remove(ClipKey::link);
+            if (const QVariantList markers = head.value(ClipKey::markers).toList(); !markers.isEmpty()) {
+                const int headCut = in + mixIn + headLen;
+                const int tailCut = in + mixIn + tailOffset;
+                QVariantList headMarkers, tailMarkers;
+                for (const QVariant &mv : markers) {
+                    const int mf = mv.toMap().value(QStringLiteral("frame")).toInt();
+                    if (mf < headCut)
+                        headMarkers.append(mv);
+                    else if (mf >= tailCut)
+                        tailMarkers.append(mv);
+                }
+                head.insert(ClipKey::markers, headMarkers);
+                tail.insert(ClipKey::markers, tailMarkers);
+            }
+            if (const QVariantList volKf = head.value(ClipKey::volumeKf).toList(); !volKf.isEmpty()) {
+                QVariantList leftVol, unusedRight;
+                splitKeys(volKf, "db", headLen, &leftVol, &unusedRight);
+                head.insert(ClipKey::volumeKf, leftVol);
+            }
+            rebaseEntryKeys(tail, tailOffset);
+            rebaseEntryClocks(tail, tailOffset);
+            result.append(std::move(head));
+            lastV1 = result.size();
+            result.append(std::move(tail));
         } else if (clipStart < start) {
             map.insert(ClipKey::out,
                        in + mixIn + (start - clipStart) - 1);
             map.insert(ClipKey::fadeOut, 0);
-            map.insert(ClipKey::mixOut, 0);
-            result.append(map); // keeps its head
+            clearMixOut(map);
+            lastV1 = result.size();
+            result.append(std::move(map)); // keeps its head
         } else {
-            map.insert(ClipKey::in, in + (end - clipStart) + 1);
+            const int cutOff = end - clipStart + 1;
+            map.insert(ClipKey::in, in + cutOff);
             map.insert(ClipKey::fadeIn, 0);
-            rebaseEntryKeys(map, end - clipStart + 1);
-            result.append(map); // keeps its tail
+            rebaseEntryKeys(map, cutOff);
+            rebaseEntryClocks(map, cutOff);
+            lastV1 = result.size();
+            result.append(std::move(map)); // keeps its tail
         }
     }
     return rebuild(result, before);
@@ -1120,12 +1169,33 @@ void Timeline::keepCarvedClips(int track, int from, int to) {
 }
 
 int Timeline::clipIndexAt(int track, int position) const {
-    for (const QVariant &v : entries()) {
-        const QVariantMap map = v.toMap();
-        if (map.value(ClipKey::track).toInt() == track
-            && (map.contains(ClipKey::audioTiming) ? m_profile && AudioTimeline::startsAt(map,{qint64(position)*m_profile->frame_rate_den(),m_profile->frame_rate_num()})
-                                            : map.value(ClipKey::start).toInt() == position))
-            return map.value(ClipKey::index).toInt();
+    if (track < 0 || track >= trackCount() || position < 0 || !primary())
+        return -1;
+    const QVariantList &logical = m_tracks[size_t(track)].audioEntries;
+    if (!logical.isEmpty()) {
+        if (!m_profile)
+            return -1;
+        const AudioTimeline::Time at{qint64(position) * m_profile->frame_rate_den(), m_profile->frame_rate_num()};
+        for (int i = 0; i < logical.size(); ++i)
+            if (AudioTimeline::startsAt(logical.at(i).toMap(), at))
+                return i;
+        return -1;
+    }
+    const edit::Playlist *pl = playlistOn(track);
+    int cursor = 0, clipIndex = 0;
+    const int n = pl->count();
+    for (int i = 0; i < n; ++i) {
+        const int len = pl->clip_length(i);
+        if (pl->is_blank(i) || pl->is_mix(i)) {
+            cursor += len;
+            continue;
+        }
+        if (cursor == position)
+            return clipIndex;
+        if (cursor > position)
+            return -1;
+        cursor += len;
+        ++clipIndex;
     }
     return -1;
 }
@@ -1155,7 +1225,8 @@ void Timeline::applyEntryAttributes(int at, int index, const ClipEntry &e) {
     if (at >= 1 && (e.rectX != 0.0 || e.rectY != 0.0 || e.rectW != 1.0 || e.rectH != 1.0 || e.rotation != 0.0
                     || e.anchorX != 0.5 || e.anchorY != 0.5))
         setRectAt(at, index, e.rectX, e.rectY, e.rectW, e.rectH, e.rotation, e.anchorX, e.anchorY);
-    if (e.cropL != 0.0 || e.cropR != 0.0 || e.cropT != 0.0 || e.cropB != 0.0)
+    if (e.cropL != 0.0 || e.cropR != 0.0 || e.cropT != 0.0 || e.cropB != 0.0
+        || e.cropInvert || e.cropFeather != 0.0)
         setCropAt(at, index, e.cropL, e.cropR, e.cropT, e.cropB, e.cropFeather, e.cropInvert);
     if (ClipEntry::orDefault(e.frameBlend) > 0)
         setFrameBlendAt(at, index, *e.frameBlend);
@@ -1368,19 +1439,42 @@ bool Timeline::pasteAttributes(int track, int index, const QVariantMap &src,
 
 // Clip index of the clip on `track` whose span contains `position`.
 int Timeline::clipIndexContaining(int track, int position) const {
-    for (const QVariant &v : entries()) {
-        const QVariantMap map = v.toMap();
-        if (map.value(ClipKey::track).toInt() != track
-            || map.value(ClipKey::gap).toBool())
-            continue;
-        if(map.contains(ClipKey::audioTiming)) {
-            if(m_profile && AudioTimeline::contains(map,{qint64(position)*m_profile->frame_rate_den(),m_profile->frame_rate_num()}))
-                return map.value(ClipKey::index).toInt();
+    if (track < 0 || track >= trackCount() || position < 0 || !primary())
+        return -1;
+    const QVariantList &logical = m_tracks[size_t(track)].audioEntries;
+    if (!logical.isEmpty()) {
+        if (!m_profile)
+            return -1;
+        const AudioTimeline::Time at{qint64(position) * m_profile->frame_rate_den(), m_profile->frame_rate_num()};
+        for (int i = 0; i < logical.size(); ++i) {
+            const QVariantMap map = logical.at(i).toMap();
+            if (!map.value(ClipKey::gap).toBool() && AudioTimeline::contains(map, at))
+                return i;
+        }
+        return -1;
+    }
+    const edit::Playlist *pl = playlistOn(track);
+    int cursor = 0, clipIndex = 0;
+    const int n = pl->count();
+    for (int i = 0; i < n; ++i) {
+        const int len = pl->clip_length(i);
+        if (pl->is_blank(i) || pl->is_mix(i)) {
+            cursor += len;
             continue;
         }
-        const int start = map.value(ClipKey::start).toInt();
-        if (position >= start && position < start + map.value(ClipKey::frames).toInt())
-            return map.value(ClipKey::index).toInt();
+        int span = len;
+        if (i + 1 < n && pl->is_mix(i + 1))
+            span += pl->clip_length(i + 1);
+        if (position >= cursor && position < cursor + span) {
+            std::unique_ptr<edit::Producer> cut(pl->get_clip(i));
+            const bool isGap = cut && cut->parent().get_int("omavid:gap") != 0;
+            if (!isGap)
+                return clipIndex;
+        }
+        if (cursor > position)
+            return -1;
+        cursor += len;
+        ++clipIndex;
     }
     return -1;
 }
@@ -2209,6 +2303,8 @@ bool Timeline::movePlain(int from, int to) {
             lane0.append(map);
         }
     }
+    if (from >= lane0.size() || to >= lane0.size())
+        return false;
     lane0.insert(to, lane0.takeAt(from));
     for (int i = 0; i < lane0.size(); ++i) {
         QVariantMap map = lane0.at(i).toMap();

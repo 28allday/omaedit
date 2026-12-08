@@ -250,7 +250,7 @@ void Backend::revealClip(int libraryIndex) {
     const QFileInfo info(path);
     if (!info.exists()) {
         setStatus(tr("%1 was not found. It may have been moved or deleted.").arg(info.fileName()));
-        if (m_backgroundTasks) m_backgroundTasks->post("error", tr("Could not open project"), m_status);
+        if (m_backgroundTasks) m_backgroundTasks->post("error", tr("Could not open media"), m_status);
         return;
     }
     setStatus(tr("Revealed %1").arg(info.fileName()));

@@ -3,8 +3,10 @@
 #include <malloc.h>
 #endif
 #include "playerworker.h"
+#include <QHash>
 #include <QSet>
 #include <QLockFile>
+#include <algorithm>
 #include <vector>
 #include <QCryptographicHash>
 #include <QMutex>
@@ -234,6 +236,73 @@ bool RenderPresets::nameTaken(const QString &name) const {
     return false;
 }
 
+static QVariantMap stripPresetJobKeys(const QVariantMap &spec) {
+    QVariantMap s = ExportSpec::normalized(spec);
+    // A preset is settings, not a job: no range, no cues.
+    s.remove(QStringLiteral("rangeIn"));
+    s.remove(QStringLiteral("rangeOut"));
+    s.remove(QStringLiteral("captionCues"));
+    s.remove(QStringLiteral("captionTracks"));
+    s.remove(QStringLiteral("captionTrack"));
+    s.remove(QStringLiteral("overwritePaths"));
+    return s;
+}
+
+static void extractCaptionsFromSnapshot(const QVariantMap &snapshot, int *captionTrackOut,
+                                        QVariantList *captionCuesOut, QVariantList *captionTracksOut) {
+    const QVariantList tracks = snapshot.value(QStringLiteral("tracks")).toList();
+    const QVariantList entries = snapshot.value(QStringLiteral("entries")).toList();
+    int captionTrack = -1;
+    QSet<int> named;
+    for (int i = 0; i < tracks.size(); ++i) {
+        const QVariantMap t = tracks.at(i).toMap();
+        const QString tname = t.value(QStringLiteral("name")).toString();
+        if (tname == QStringLiteral("Captions")) named.insert(i);
+        if (captionTrack < 0 && (t.value(QStringLiteral("mix")).toMap().value(QStringLiteral("editKind")).toString() == QStringLiteral("caption")
+                                 || tname == QStringLiteral("Captions")))
+            captionTrack = i;
+    }
+    QHash<int, QVariantList> byTrack;
+    QVariantList allCues;
+    for (const QVariant &v : entries) {
+        const QVariantMap e = v.toMap();
+        if (e.value(QStringLiteral("lane")).toInt() < 1) continue;
+        const QString title = e.value(QStringLiteral("title")).toString();
+        const int track = e.value(QStringLiteral("track")).toInt();
+        if (title.isEmpty() || (!e.value(QStringLiteral("caption")).toBool() && !named.contains(track))) continue;
+        const QVariantMap cue{{QStringLiteral("start"), e.value(QStringLiteral("start")).toInt()},
+                              {QStringLiteral("frames"), e.value(QStringLiteral("frames")).toInt()},
+                              {QStringLiteral("text"), title}};
+        byTrack[track].append(cue);
+        allCues.append(cue);
+    }
+    const auto byStart = [](const QVariant &a, const QVariant &b) {
+        return a.toMap().value(QStringLiteral("start")).toInt() < b.toMap().value(QStringLiteral("start")).toInt();
+    };
+    std::stable_sort(allCues.begin(), allCues.end(), byStart);
+    QVariantList trackList;
+    for (int track = 0; track < tracks.size(); ++track) {
+        if (!byTrack.contains(track)) continue;
+        QVariantList cues = byTrack.value(track);
+        std::stable_sort(cues.begin(), cues.end(), byStart);
+        const QVariantMap mix = tracks.at(track).toMap().value(QStringLiteral("mix")).toMap();
+        const QVariantMap language = mix.value(QStringLiteral("language")).toMap();
+        const QString code = language.value(QStringLiteral("code")).toString();
+        const QVariantMap style = mix.value(QStringLiteral("captionStyle")).toMap();
+        const QString place = style.value(QStringLiteral("place")).toString();
+        const QString align = style.value(QStringLiteral("align")).toString();
+        trackList.append(QVariantMap{{QStringLiteral("track"), track},
+                                     {QStringLiteral("code"), code == QStringLiteral("und") ? QString() : code},
+                                     {QStringLiteral("name"), code == QStringLiteral("und") ? QString() : language.value(QStringLiteral("name")).toString()},
+                                     {QStringLiteral("place"), place == QStringLiteral("top") || place == QStringLiteral("centre") ? place : QStringLiteral("bottom")},
+                                     {QStringLiteral("align"), align == QStringLiteral("left") || align == QStringLiteral("right") ? align : QStringLiteral("centre")},
+                                     {QStringLiteral("cues"), cues}});
+    }
+    *captionTrackOut = captionTrack;
+    *captionCuesOut = std::move(allCues);
+    *captionTracksOut = std::move(trackList);
+}
+
 QString RenderPresets::savePreset(const QString &nameIn, const QVariantMap &spec) {
     const QString name = nameIn.trimmed();
     if (name.isEmpty() || nameTaken(name))
@@ -242,14 +311,7 @@ QString RenderPresets::savePreset(const QString &nameIn, const QVariantMap &spec
     const QString id = QStringLiteral("custom-") + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
     p.insert(QStringLiteral("id"), id);
     p.insert(QStringLiteral("name"), name);
-    QVariantMap s = ExportSpec::normalized(spec);
-    // A preset is settings, not a job: no range, no cues.
-    s.remove(QStringLiteral("rangeIn"));
-    s.remove(QStringLiteral("rangeOut"));
-    s.remove(QStringLiteral("captionCues"));
-    s.remove(QStringLiteral("captionTrack"));
-    s.remove(QStringLiteral("overwritePaths"));
-    p.insert(QStringLiteral("spec"), s);
+    p.insert(QStringLiteral("spec"), stripPresetJobKeys(spec));
     p.insert(QStringLiteral("favorite"), false);
     m_custom.append(p);
     save();
@@ -262,13 +324,7 @@ bool RenderPresets::updatePreset(const QString &id, const QVariantMap &spec) {
     if (i < 0)
         return false;
     QVariantMap p = m_custom.at(i).toMap();
-    QVariantMap s = ExportSpec::normalized(spec);
-    s.remove(QStringLiteral("rangeIn"));
-    s.remove(QStringLiteral("rangeOut"));
-    s.remove(QStringLiteral("captionCues"));
-    s.remove(QStringLiteral("captionTrack"));
-    s.remove(QStringLiteral("overwritePaths"));
-    p.insert(QStringLiteral("spec"), s);
+    p.insert(QStringLiteral("spec"), stripPresetJobKeys(spec));
     m_custom[i] = p;
     save();
     rebuild();
@@ -564,6 +620,10 @@ struct RenderQueue::SnapshotSave {
     quint64 version;
     QString file;
     bool saved = false;
+    bool captionsFromSnapshot = false;
+    int captionTrack = -1;
+    QVariantList captionCues;
+    QVariantList captionTracks;
 };
 
 RenderQueue::~RenderQueue() {
@@ -582,7 +642,11 @@ RenderQueue::~RenderQueue() {
 }
 
 void RenderQueue::attachSnapshot(int id, const QVariantMap &snapshot) {
-    if (indexOf(id) < 0 || id == m_activeJob) return;
+    const int idx = indexOf(id);
+    if (idx < 0 || id == m_activeJob) return;
+    const QVariantMap existingSpec = m_jobs.at(idx).toMap().value(QStringLiteral("spec")).toMap();
+    const bool refreshCaptions = !existingSpec.contains(QStringLiteral("captionTracks"))
+                                 && !existingSpec.contains(QStringLiteral("captionCues"));
     auto result = std::make_shared<SnapshotSave>();
     result->id = id;
     result->version = ++m_snapshotVersion;
@@ -593,7 +657,11 @@ void RenderQueue::attachSnapshot(int id, const QVariantMap &snapshot) {
     const QString prefix = m_snapshotNamespace + QLatin1Char('-');
     // QVariant containers share their storage; serialization, hashing and disk
     // access all happen on this serial worker, away from the interface thread.
-    m_snapshotPool.start(QRunnable::create([this, result, snapshot, directory, prefix] {
+    m_snapshotPool.start(QRunnable::create([this, result, snapshot, directory, prefix, refreshCaptions] {
+        if (refreshCaptions) {
+            extractCaptionsFromSnapshot(snapshot, &result->captionTrack, &result->captionCues, &result->captionTracks);
+            result->captionsFromSnapshot = true;
+        }
         const QByteArray bytes = QJsonDocument::fromVariant(snapshot).toJson(QJsonDocument::Compact);
         result->file = directory + QLatin1Char('/') + prefix
                        + QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex())
@@ -619,6 +687,11 @@ void RenderQueue::finishSnapshot(const std::shared_ptr<SnapshotSave> &result, bo
         if (result->saved) {
             spec[QStringLiteral("snapshotFile")] = result->file;
             spec[QStringLiteral("snapshotReady")] = true;
+            if (result->captionsFromSnapshot) {
+                spec[QStringLiteral("captionTrack")] = result->captionTrack;
+                spec[QStringLiteral("captionCues")] = result->captionCues;
+                spec[QStringLiteral("captionTracks")] = result->captionTracks;
+            }
             job[QStringLiteral("spec")] = spec;
         } else {
             job[QStringLiteral("status")] = QStringLiteral("failed");
@@ -716,7 +789,15 @@ void RenderQueue::onEnded(bool ok, const QString &path, const QString &reason, c
             j.insert(QStringLiteral("percent"), 100);
             j.insert(QStringLiteral("status"), j.value(QStringLiteral("warnings")).toStringList().isEmpty()
                                                     ? QStringLiteral("completed") : QStringLiteral("warning"));
-            j.insert(QStringLiteral("bytes"), QFileInfo(path).size());
+            const qint64 bytes = [&] {
+                const QFileInfo outInfo(path);
+                if (!outInfo.isDir()) return outInfo.size();
+                qint64 total = 0;
+                for (const QFileInfo &f : QDir(path).entryInfoList(QDir::Files | QDir::NoDotAndDotDot))
+                    total += f.size();
+                return total;
+            }();
+            j.insert(QStringLiteral("bytes"), bytes);
         } else if (reason == QStringLiteral("Cancelled")) {
             j.insert(QStringLiteral("status"), QStringLiteral("cancelled"));
             m_anyCancelled = true;
@@ -836,10 +917,14 @@ int RenderQueue::duplicateJob(int id) {
         for(const auto &v:m_jobs)used=used||v.toMap().value("path").toString()==path;
         if(!used)break;
     }
-    // The copy renders the project as it is now, with its own snapshot —
-    // never the original's file (which may not exist yet, or be stale).
+    // The copy renders the project as it is now, with its own snapshot and
+    // refreshed captions — never the original's file or stale cues.
     QVariantMap spec = j.value(QStringLiteral("spec")).toMap();
     spec.remove(QStringLiteral("snapshotFile"));
+    spec.remove(QStringLiteral("captionCues"));
+    spec.remove(QStringLiteral("captionTracks"));
+    spec.remove(QStringLiteral("captionTrack"));
+    spec.remove(QStringLiteral("overwritePaths"));
     spec.insert(QStringLiteral("snapshotReady"), false);
     const int copy = enqueue(j.value(QStringLiteral("name")).toString(), path, spec,
                              j.value(QStringLiteral("preset")).toString(), j.value(QStringLiteral("warnings")).toStringList());

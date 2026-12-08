@@ -284,9 +284,11 @@ Rectangle {
         anchors.right: parent.right
         anchors.rightMargin: Theme.s2
         visible: !root.skimEnabled || !root.snapEnabled
-        text: (root.skimEnabled ? "" : qsTr("HOVER PREVIEW OFF (S)"))
+        readonly property string skimHint: Commands.hint("view.skimming")
+        readonly property string snapHint: Commands.hint("view.snapping")
+        text: (root.skimEnabled ? "" : (skimHint !== "" ? qsTr("HOVER PREVIEW OFF (%1)").arg(skimHint) : qsTr("HOVER PREVIEW OFF")))
               + (!root.skimEnabled && !root.snapEnabled ? "   " : "")
-              + (root.snapEnabled ? "" : qsTr("SNAP OFF (N)"))
+              + (root.snapEnabled ? "" : (snapHint !== "" ? qsTr("SNAP OFF (%1)").arg(snapHint) : qsTr("SNAP OFF")))
         color: Theme.textMuted
         font.family: Theme.fontFamily
         font.pixelSize: Theme.fsLabel

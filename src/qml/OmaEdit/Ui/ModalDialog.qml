@@ -3,7 +3,9 @@ import QtQuick.Controls as C
 
 C.Dialog {
     id: dialog
-    onVisibleChanged: Commands.popupVisibility(dialog, visible)
+    property bool blocksShortcuts: modal
+    onVisibleChanged: Commands.popupVisibility(dialog, visible && blocksShortcuts)
+    onBlocksShortcutsChanged: Commands.popupVisibility(dialog, visible && blocksShortcuts)
     Component.onDestruction: Commands.popupVisibility(dialog, false)
     parent: C.Overlay.overlay
     anchors.centerIn: parent

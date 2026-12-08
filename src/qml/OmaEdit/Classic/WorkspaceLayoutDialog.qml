@@ -174,7 +174,7 @@ Ui.ModalDialog {
                                     return s.name || qsTr("Display");
                                 })
                                 currentIndex: backend.workspaceLayouts.screens.findIndex(function(s) {
-                                    return modelData.window.screen && s.name === modelData.window.screen.name;
+                                    return !!modelData.window && modelData.window.screen && s.name === modelData.window.screen.name;
                                 })
                                 onActivated: function(i) {
                                     modelData.moveToScreen(backend.workspaceLayouts.screens[i].name);

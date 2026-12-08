@@ -490,7 +490,7 @@ bool Timeline::chooseSoundSourceIn(QVariantMap &camera, int source) {
 }
 
 QList<int> Timeline::placedPiecesOf(int track, int index) const {
-    struct Piece { int index, start, end; bool plain; double origin; bool in; };
+    struct Piece { int index, start, end; bool plain; double origin; };
     QList<Piece> pieces;
     const QVariantMap here = entryMapOn(track, index);
     const QVariantMap camera = multicamDefinition(here);
@@ -501,31 +501,58 @@ QList<int> Timeline::placedPiecesOf(int track, int index) const {
             continue;
         const QVariantMap own = multicamDefinition(e);
         if (!sameCamera(camera, own)) continue;
-        Piece p{e.value(ClipKey::index).toInt(), e.value(ClipKey::start).toInt(), 0, false, 0., false};
+        Piece p{e.value(ClipKey::index).toInt(), e.value(ClipKey::start).toInt(), 0, false, 0.};
         p.end = p.start + e.value(ClipKey::frames).toInt();
         // Where the multicam clip's own first moment would lie on the
         // timeline, by this piece: the same for every piece still in step.
         double seconds = 0;
         p.plain = plainSegment(e) && momentOf(e, own, fps(), &seconds);
         p.origin = p.start - seconds * fps();
-        p.in = p.index == index;
         pieces.append(p);
     }
-    for (bool again = true; again;) {
-        again = false;
-        for (Piece &p : pieces) {
-            if (p.in) continue;
-            for (const Piece &q : std::as_const(pieces)) {
-                if (!q.in) continue;
-                const bool touches = (p.index == q.index + 1 && p.start == q.end) || (q.index == p.index + 1 && q.start == p.end);
-                if (touches || (p.plain && q.plain && std::abs(p.origin - q.origin) < .5)) { p.in = again = true; break; }
-            }
+    if (pieces.isEmpty())
+        return {};
+    std::sort(pieces.begin(), pieces.end(), [](const Piece &a, const Piece &b) { return a.index < b.index; });
+    const int n = pieces.size();
+    std::vector<int> parent(static_cast<size_t>(n));
+    std::iota(parent.begin(), parent.end(), 0);
+    auto find = [&](int x) {
+        while (parent[size_t(x)] != x) {
+            parent[size_t(x)] = parent[size_t(parent[size_t(x)])];
+            x = parent[size_t(x)];
         }
-    }
+        return x;
+    };
+    auto unite = [&](int a, int b) {
+        a = find(a);
+        b = find(b);
+        if (a != b) parent[size_t(a)] = b;
+    };
+    // Adjacent pieces that touch on the track belong together.
+    for (int i = 0; i + 1 < n; ++i)
+        if (pieces.at(i + 1).index == pieces.at(i).index + 1 && pieces.at(i + 1).start == pieces.at(i).end)
+            unite(i, i + 1);
+    // Plain pieces within 0.5 frames of the same timeline origin form contiguous
+    // clusters when ordered by origin.
+    QList<int> byOrigin;
+    byOrigin.reserve(n);
+    for (int i = 0; i < n; ++i)
+        if (pieces.at(i).plain)
+            byOrigin.append(i);
+    std::sort(byOrigin.begin(), byOrigin.end(), [&](int a, int b) { return pieces.at(a).origin < pieces.at(b).origin; });
+    for (int i = 1; i < byOrigin.size(); ++i)
+        if (pieces.at(byOrigin.at(i)).origin - pieces.at(byOrigin.at(i - 1)).origin < .5)
+            unite(byOrigin.at(i - 1), byOrigin.at(i));
+    int seed = -1;
+    for (int i = 0; i < n; ++i)
+        if (pieces.at(i).index == index) { seed = i; break; }
+    if (seed < 0)
+        return {};
+    const int root = find(seed);
     QList<int> found;
-    for (const Piece &p : std::as_const(pieces))
-        if (p.in) found.append(p.index);
-    std::sort(found.begin(), found.end());
+    for (int i = 0; i < n; ++i)
+        if (find(i) == root)
+            found.append(pieces.at(i).index);
     return found;
 }
 

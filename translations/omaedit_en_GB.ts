@@ -5709,6 +5709,10 @@
             <source>Beat map of %1 cleared</source>
             <translation>Beat map of %1 cleared</translation>
         </message>
+        <message>
+            <source>That caption track is locked</source>
+            <translation>That caption track is locked</translation>
+        </message>
     </context>
     <context>
         <name>BackgroundTasks</name>
@@ -14569,6 +14573,74 @@ Drag to change length</translation>
             <source>Colour, crop, transform, retime and audio settings appear here.</source>
             <translation>Colour, crop, transform, retime and audio settings appear here.</translation>
         </message>
+        <message>
+            <source>Disabled</source>
+            <translation>Disabled</translation>
+        </message>
+        <message>
+            <source>small</source>
+            <translation>small</translation>
+        </message>
+        <message>
+            <source>medium</source>
+            <translation>medium</translation>
+        </message>
+        <message>
+            <source>large</source>
+            <translation>large</translation>
+        </message>
+        <message>
+            <source>left</source>
+            <translation>left</translation>
+        </message>
+        <message>
+            <source>centre</source>
+            <translation>centre</translation>
+        </message>
+        <message>
+            <source>right</source>
+            <translation>right</translation>
+        </message>
+        <message>
+            <source>bold</source>
+            <translation>bold</translation>
+        </message>
+        <message>
+            <source>italic</source>
+            <translation>italic</translation>
+        </message>
+        <message>
+            <source>box</source>
+            <translation>box</translation>
+        </message>
+        <message>
+            <source>no outline</source>
+            <translation>no outline</translation>
+        </message>
+        <message>
+            <source>Fade curve</source>
+            <translation>Fade curve</translation>
+        </message>
+        <message>
+            <source>Shape of the ramps at the clip&apos;s fade in and fade out</source>
+            <translation>Shape of the ramps at the clip&apos;s fade in and fade out</translation>
+        </message>
+        <message>
+            <source>Logarithmic</source>
+            <translation>Logarithmic</translation>
+        </message>
+        <message>
+            <source>Linear</source>
+            <translation>Linear</translation>
+        </message>
+        <message>
+            <source>Equal power</source>
+            <translation>Equal power</translation>
+        </message>
+        <message>
+            <source>Smooth</source>
+            <translation>Smooth</translation>
+        </message>
     </context>
     <context>
         <name>InspectorSection</name>
@@ -15251,6 +15323,10 @@ Drag to change length</translation>
             <location line="+10"/>
             <source>Viewer</source>
             <translation>Viewer</translation>
+        </message>
+        <message>
+            <source>%1 fps · %2 dropped</source>
+            <translation>%1 fps · %2 dropped</translation>
         </message>
     </context>
     <context>
@@ -22767,6 +22843,26 @@ Drag to change length</translation>
             <source>Not available</source>
             <translation>Not available</translation>
         </message>
+        <message>
+            <source>OmaEdit opens on Media; window size and track height come back as they were.</source>
+            <translation>OmaEdit opens on Media; window size and track height come back as they were.</translation>
+        </message>
+        <message>
+            <source>Hovering the timeline scrubs the picture (%1)</source>
+            <translation>Hovering the timeline scrubs the picture (%1)</translation>
+        </message>
+        <message>
+            <source>Hovering the timeline scrubs the picture</source>
+            <translation>Hovering the timeline scrubs the picture</translation>
+        </message>
+        <message>
+            <source>Drags snap to edits, the playhead and markers (%1)</source>
+            <translation>Drags snap to edits, the playhead and markers (%1)</translation>
+        </message>
+        <message>
+            <source>Drags snap to edits, the playhead and markers</source>
+            <translation>Drags snap to edits, the playhead and markers</translation>
+        </message>
     </context>
     <context>
         <name>PresetBrowser</name>
@@ -25286,6 +25382,18 @@ Saved %2. The named project and its backups will remain available.</translation>
             <location line="+2"/>
             <source>Remove</source>
             <translation>Remove</translation>
+        </message>
+        <message>
+            <source>Rendering is already in progress</source>
+            <translation>Rendering is already in progress</translation>
+        </message>
+        <message>
+            <source>Start rendering all queued jobs</source>
+            <translation>Start rendering all queued jobs</translation>
+        </message>
+        <message>
+            <source>Add a job to the queue to render</source>
+            <translation>Add a job to the queue to render</translation>
         </message>
     </context>
     <context>
@@ -30881,6 +30989,22 @@ Saved %2. The named project and its backups will remain available.</translation>
             <source>SNAP OFF (N)</source>
             <translation>SNAP OFF (N)</translation>
         </message>
+        <message>
+            <source>HOVER PREVIEW OFF (%1)</source>
+            <translation>HOVER PREVIEW OFF (%1)</translation>
+        </message>
+        <message>
+            <source>HOVER PREVIEW OFF</source>
+            <translation>HOVER PREVIEW OFF</translation>
+        </message>
+        <message>
+            <source>SNAP OFF (%1)</source>
+            <translation>SNAP OFF (%1)</translation>
+        </message>
+        <message>
+            <source>SNAP OFF</source>
+            <translation>SNAP OFF</translation>
+        </message>
     </context>
     <context>
         <name>TimecodeField</name>
@@ -31433,6 +31557,14 @@ Saved %2. The named project and its backups will remain available.</translation>
             <location line="+4"/>
             <source>Show only clips of this kind in the list</source>
             <translation>Show only clips of this kind in the list</translation>
+        </message>
+        <message>
+            <source>No markers</source>
+            <translation>No markers</translation>
+        </message>
+        <message>
+            <source>No clips</source>
+            <translation>No clips</translation>
         </message>
     </context>
     <context>

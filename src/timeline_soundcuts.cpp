@@ -56,11 +56,19 @@ bool Timeline::prepareAudioTrack(int track, const QVariantList &clips, Track *pr
         const auto settings=m_mediaSources.value(entry.value(ClipKey::path).toString(),entry.value(ClipKey::sourceMeta)).toMap();
         // Unsupported processing must be explicit while the precise graph is
         // integrated. Never silently drop a saved effect or retime its samples.
+        static const QStringList knownEq = {
+            QString(), QStringLiteral("bass-boost"), QStringLiteral("bass-reduce"),
+            QStringLiteral("treble-boost"), QStringLiteral("treble-reduce"),
+            QStringLiteral("voice"), QStringLiteral("hum")};
+        static const QStringList knownAudioMap = {
+            QString(), QStringLiteral("mono"), QStringLiteral("swap"),
+            QStringLiteral("left"), QStringLiteral("right")};
         if (!qFuzzyCompare(qAbs(entry.value(ClipKey::speed,1.).toDouble()),1.) || !entry.value(ClipKey::retime).toMap().isEmpty()
             || !qFuzzyCompare(interpretationFactor(settings),1.) || entry.value(ClipKey::sourceOrigin).toDouble()!=0.
             || entry.value(ClipKey::fadeIn).toInt()!=0 || entry.value(ClipKey::fadeOut).toInt()!=0
-            || !entry.value(ClipKey::volumeKf).toList().isEmpty() || !entry.value(ClipKey::eq).toString().isEmpty()
-            || entry.value(ClipKey::normalize).toBool() || !entry.value(ClipKey::audioMap).toString().isEmpty()
+            || !entry.value(ClipKey::volumeKf).toList().isEmpty()
+            || !knownEq.contains(entry.value(ClipKey::eq).toString())
+            || !knownAudioMap.contains(entry.value(ClipKey::audioMap).toString())
             || entry.value(ClipKey::mixIn).toInt()!=0 || entry.value(ClipKey::mixOut).toInt()!=0
             || !entry.value(ClipKey::compoundJson).toString().isEmpty() || !entry.value(ClipKey::mcam).toString().isEmpty())
             return refuse(QT_TRANSLATE_NOOP("Timeline","This sound processing is not yet supported with precise cut timing."));
@@ -498,9 +506,23 @@ bool Timeline::setAudioEntry(int track, int index, const QVariantMap &changes) {
     if (track<1 || track>=trackCount() || trackLocked(track)) return false;
     auto cuts=m_tracks[size_t(track)].audioEntries;
     if (index<0 || index>=cuts.size()) return false;
-    auto entry=cuts[index].toMap(); for(auto it=changes.cbegin();it!=changes.cend();++it)entry[it.key()]=it.value();
-    if(changes.contains("volume") || changes.contains("pan")) {
-        auto bypass=entry.value(ClipKey::bypass).toStringList();bypass.removeAll("level");entry[ClipKey::bypass]=bypass;
+    auto entry=cuts[index].toMap();
+    for (auto it = changes.cbegin(); it != changes.cend(); ++it) {
+        if (!it.value().isValid()) entry.remove(it.key());
+        else entry[it.key()] = it.value();
+    }
+    auto bypass = entry.value(ClipKey::bypass).toStringList();
+    bool bypassChanged = false;
+    const auto clearBypass = [&](const QString &k) {
+        if (bypass.removeAll(k) > 0) bypassChanged = true;
+    };
+    if (changes.contains("volume") || changes.contains("pan")) clearBypass(QStringLiteral("level"));
+    if (changes.contains("audioMap")) clearBypass(QStringLiteral("audioMap"));
+    if (changes.contains("normalize")) clearBypass(QStringLiteral("normalize"));
+    if (changes.contains("eq")) clearBypass(QStringLiteral("eq"));
+    if (bypassChanged) {
+        if (bypass.isEmpty()) entry.remove(ClipKey::bypass);
+        else entry[ClipKey::bypass] = bypass;
     }
     cuts[index]=entry; return restoreAudioTrack(track,cuts);
 }

@@ -146,6 +146,7 @@ ColorWorkspace {
         function onColorAssetChosen(action,path) { page.chooseColorAsset(action,path) }
         function onLutFileChosen(path) { page.chooseLut(path) }
         function onLutApplyFinished(changed, message) { page.finishLutApply(changed, message) }
+        function onProjectPlaybackReset() { page.selection = [] }
     }
     
     

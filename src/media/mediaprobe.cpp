@@ -20,6 +20,7 @@ extern "C" {
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <list>
 #include <numeric>
 
 namespace media {
@@ -256,11 +257,19 @@ Probe probe(const QString &path) {
     for (unsigned i = 0; timecode.isEmpty() && i < format->nb_streams; ++i) timecode = tagOf(format->streams[i]->metadata, "timecode");
     if (!timecode.isEmpty()) {
         meta.insert(QStringLiteral("timecode"), timecode);
-        const QStringList bits = timecode.split(QRegularExpression(QStringLiteral("[:;]")));
-        if (bits.size() == 4) {
+        static const QRegularExpression form(QStringLiteral("^(\\d{1,2})[:;.](\\d{1,2})[:;.](\\d{1,2})([:;.,])(\\d{1,3})$"));
+        if (const QRegularExpressionMatch m = form.match(timecode); m.hasMatch()) {
             const double rate = fps > 0 ? fps : 25.0;
-            const qint64 seconds = bits.at(0).toInt() * 3600 + bits.at(1).toInt() * 60 + bits.at(2).toInt();
-            meta.insert(QStringLiteral("timecodeFrames"), qint64(qRound64(seconds * rate)) + bits.at(3).toInt());
+            const int nominal = qMax(1, qRound(rate));
+            const bool drop = m.captured(4) == QLatin1String(";") && (nominal == 30 || nominal == 60);
+            const qint64 h = m.captured(1).toLongLong(), mi = m.captured(2).toLongLong(),
+                         s = m.captured(3).toLongLong(), f = m.captured(5).toLongLong();
+            qint64 frames = ((h * 3600 + mi * 60 + s) * nominal) + f;
+            if (drop) {
+                const qint64 d = nominal / 30 * 2, minutes = h * 60 + mi;
+                frames -= d * (minutes - minutes / 10);
+            }
+            meta.insert(QStringLiteral("timecodeFrames"), frames);
         }
     }
     for (const char *key : {"make", "com.apple.quicktime.make", "com.android.manufacturer"})
@@ -283,20 +292,57 @@ Probe probe(const QString &path) {
     return p;
 }
 
-Probe probeCached(const QString &path) {
-    struct Known { qint64 size; QDateTime modified; Probe probe; };
-    static QMutex mutex;
-    static QHash<QString, Known> known;
-    const QFileInfo info(path);
-    {
+namespace {
+template <typename Value, size_t Capacity>
+struct FileLruCache {
+    struct Entry {
+        qint64 size = 0;
+        QDateTime modified;
+        Value value;
+        std::list<QString>::iterator pos;
+    };
+    QMutex mutex;
+    std::list<QString> order;  // MRU at front, LRU at back
+    QHash<QString, Entry> entries;
+
+    bool find(const QString &path, qint64 size, const QDateTime &modified, Value *out) {
         QMutexLocker lock(&mutex);
-        const auto it = known.constFind(path);
-        if (it != known.constEnd() && it->size == info.size() && it->modified == info.lastModified()) return it->probe;
+        const auto it = entries.find(path);
+        if (it == entries.end() || it->size != size || it->modified != modified) return false;
+        order.splice(order.begin(), order, it->pos);
+        *out = it->value;
+        return true;
     }
+    void put(const QString &path, qint64 size, const QDateTime &modified, const Value &value) {
+        QMutexLocker lock(&mutex);
+        const auto it = entries.find(path);
+        if (it != entries.end()) {
+            it->size = size;
+            it->modified = modified;
+            it->value = value;
+            order.splice(order.begin(), order, it->pos);
+            return;
+        }
+        while (order.size() >= Capacity) {
+            const QString victim = order.back();
+            order.pop_back();
+            entries.remove(victim);
+        }
+        order.push_front(path);
+        entries.insert(path, Entry{size, modified, value, order.begin()});
+    }
+};
+}  // namespace
+
+Probe probeCached(const QString &path) {
+    static FileLruCache<Probe, 1024> cache;
+    const QFileInfo info(path);
+    const qint64 size = info.size();
+    const QDateTime modified = info.lastModified();
+    Probe cached;
+    if (cache.find(path, size, modified, &cached)) return cached;
     Probe p = probe(path);
-    QMutexLocker lock(&mutex);
-    if (known.size() > 1024) known.clear();
-    known.insert(path, {info.size(), info.lastModified(), p});
+    cache.put(path, size, modified, p);
     return p;
 }
 
@@ -304,23 +350,18 @@ bool soundOnly(const QString &path) {
     // Known for the file as it is (its size and date, as probeCached keeps
     // its answers): a file made again at the same path, a sound bounced again
     // with a picture, is asked about afresh.
-    struct Known { qint64 size; QDateTime modified; bool only; };
-    static QMutex mutex;
-    static QHash<QString, Known> known;
+    static FileLruCache<bool, 4096> cache;
     const QFileInfo info(path);
-    {
-        QMutexLocker lock(&mutex);
-        const auto it = known.constFind(path);
-        if (it != known.constEnd() && it->size == info.size() && it->modified == info.lastModified()) return it->only;
-    }
+    const qint64 size = info.size();
+    const QDateTime modified = info.lastModified();
+    bool cached = false;
+    if (cache.find(path, size, modified, &cached)) return cached;
     bool only = false;
     if (info.isFile()) {
         const Probe p = probeCached(path);
         only = p.valid && p.hasAudio && !p.hasVideo && !p.still;
     }
-    QMutexLocker lock(&mutex);
-    if (known.size() > 4096) known.clear();
-    known.insert(path, {info.size(), info.lastModified(), only});
+    cache.put(path, size, modified, only);
     return only;
 }
 

@@ -710,6 +710,7 @@ signals:
     // saved lines as written.
     void projectLoaded(bool ok, const QString &path, const QStringList &library, const QVariantList &records);
     void timelineCleared();
+    void timelineClearRefused(const QString &reason);
 
 protected:
     bool event(QEvent *event) override;
@@ -802,9 +803,11 @@ private:
     int m_gangSourceAnchor = 0, m_gangTimelineAnchor = 0;
     int m_gangSourceNum = 0, m_gangSourceDen = 1;
     QVariantMap m_gangFineAnchor, m_gangContext;
+    void clearMediaPreviewCache();
     QHash<QString, std::shared_ptr<MediaPlayer>> m_mediaPreviewPlayers;
     QHash<QString, QString> m_mediaPreviewPaths;
     QHash<QString, QVariantMap> m_mediaPreviewSettings;
+    QStringList m_mediaPreviewOrder;
     bool ensureAudio();
     bool audioBackpressured() const;
     void flushAudio(bool keepPaused = false);
@@ -1053,6 +1056,7 @@ private:
     };
     struct Import {
         QString path;
+        int generation = 0;
         Probed result;      // written by the pool thread, read here once `done`
         bool done = false;  // this thread's
     };
@@ -1272,9 +1276,16 @@ private:
     QVariantMap m_pendingTag; // multicam tag for the placement in flight
     void applyPendingTag(int track, int position); // clip starting there
     void applyPendingTagAt(int track, int index);
-    // The multicam viewer's decoders, one per angle, and the one thread that
-    // reads them: a grid of pictures is never made on the thread that plays.
-    struct AngleBench { QHash<QString, std::shared_ptr<MediaPlayer>> players; };
+    // The multicam viewer's decoders and single shared engine timeline on the
+    // angle thread: a grid of pictures is never made on the thread that plays.
+    struct AngleBench {
+        QHash<QString, std::shared_ptr<MediaPlayer>> players;
+        std::unique_ptr<Timeline> timeline;
+        QSet<QString> refused;
+        QString activePath, activeMode;
+        QVariantMap activeProject, activeSource, activeManagement;
+        int activeDecoderSources = 0;
+    };
     std::shared_ptr<AngleBench> m_angleBench = std::make_shared<AngleBench>();
     QThreadPool m_anglePool;
 

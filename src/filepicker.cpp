@@ -110,9 +110,16 @@ QVariantMap FileChooserHost::pathInfo(const QString &text, const QUrl &folder, c
     if (QDir::isRelativePath(path)) path = QDir(folder.toLocalFile()).filePath(path);
     path = QDir::cleanPath(path);
     QFileInfo file(path);
-    if (!file.isDir() && !suffix.isEmpty() && file.suffix().isEmpty()) {
-        path += '.' + suffix;
-        file.setFile(path);
+    if (!file.isDir() && !suffix.isEmpty()) {
+        const QStringList patterns = m_options.value(QStringLiteral("mode")).toString() == QLatin1String("save")
+            ? m_options.value(QStringLiteral("patterns")).toStringList() : QStringList();
+        const bool matches = !patterns.isEmpty()
+            ? QDir::match(patterns, file.fileName())
+            : file.fileName().endsWith(QLatin1Char('.') + suffix, Qt::CaseInsensitive);
+        if (!matches) {
+            path += QLatin1Char('.') + suffix;
+            file.setFile(path);
+        }
     }
     return {{"path", path}, {"url", QUrl::fromLocalFile(path)}, {"name", file.fileName()},
         {"parent", QUrl::fromLocalFile(file.absolutePath())}, {"exists", file.exists()},

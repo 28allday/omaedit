@@ -34,15 +34,15 @@ AudioWorkspace {
     // Only while this page is shown: it stays loaded once opened, and the
     // meters tick on every page during playback.
     trackLevels: !page.visible ? [] : backend.meters.trackLevels.map(function (m, i) { var c = Object.assign({}, m); var a = backend.meters.routingLevels[i]; if (a) { c.rms = a.rms; c.gainReduction = a.gainReduction; c.volume=a.volume; c.pan=a.pan; } return c })
-    routingLevels: backend.meters.routingLevels
+    routingLevels: page.visible ? backend.meters.routingLevels : []
     master: backend.master
     monitorSettings: backend.monitorSettings
     onMonitorEdited: function (muted, dim, mono) { backend.setMonitorOptions(muted, dim, mono) }
-    masterLeft: backend.meters.left
-    masterRight: backend.meters.right
-    loudness: backend.meters.loudness
-    loudnessHistory: backend.meters.loudnessHistory
-    spectrum: backend.meters.spectrum
+    masterLeft: page.visible ? backend.meters.left : -100
+    masterRight: page.visible ? backend.meters.right : -100
+    loudness: page.visible ? backend.meters.loudness : ({})
+    loudnessHistory: page.visible ? backend.meters.loudnessHistory : []
+    spectrum: page.visible ? backend.meters.spectrum : []
     analysis: backend.loudnessPass.result
     sounds: backend.soundLibrary.items
     soundFolders: backend.soundLibrary.folders

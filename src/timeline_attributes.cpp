@@ -165,7 +165,7 @@ bool Timeline::setCropAt(int track, int index, double l, double r,
     }
     const bool none = qFuzzyIsNull(l) && qFuzzyIsNull(r)
                       && qFuzzyIsNull(t) && qFuzzyIsNull(b);
-    const bool soft = !none && (feather > 0.0 || invert);
+    const bool soft = feather > 0.0 || invert;
     const QString marker = QStringLiteral("%1 %2 %3 %4 %5 %6")
                                .arg(QString::number(l), QString::number(r),
                                     QString::number(t), QString::number(b),
@@ -552,8 +552,13 @@ void Timeline::applyLooks(int track, int index, const ClipEntry &e) {
         }
     }
     if (e.audioCurve) setAudioFadeCurveAt(track, index, *e.audioCurve);
-    if (e.grade)
-        setGradeAt(track, index, *e.grade);
+    const QVariantMap grade = ClipEntry::orDefault(e.grade);
+    const QVariantList gradeVersions = ClipEntry::orDefault(e.gradeVersions);
+    if (!grade.isEmpty() || !gradeVersions.isEmpty()) {
+        setGradeAt(track, index, grade);
+        if (!gradeVersions.isEmpty())
+            setGradeVersionsAt(track, index, gradeVersions, ClipEntry::orDefault(e.gradeVersion));
+    }
     if (render::isScalingKey(ClipEntry::orDefault(e.scaling)))
         setScalingAt(track, index, *e.scaling);
     const int blend = ClipEntry::orDefault(e.blend);
@@ -881,20 +886,35 @@ bool Timeline::freezeFrameOn(int track, int index, int frame, int length) {
     const int out = head.value(ClipKey::out).toInt();
     const auto camera=multicamDefinition(head);const bool nativeMulticam=camera.value("version").toInt()==2;
     const double speed = qAbs(head.value(ClipKey::speed, 1.0).toDouble());
-    // `in`/`out` of a retimed entry count timewarp frames (see RetimeEdit), so
-    // the frame under the playhead is timewarp frame in + rel, and the file
-    // frame it shows is that times the speed.
-    // A reversed clip mirrors its timewarp frames (as its markers do): frame t
-    // shows what forward frame length-1-t would. Other reversed timings are
-    // refused rather than frozen on the wrong picture.
-    int timewarpFrame = in + rel;
-    if (head.value(ClipKey::speed, 1.0).toDouble() < 0.0 && !nativeMulticam) {
-        const int timewarpLength = head.value(ClipKey::length).toInt();
-        if (head.contains(ClipKey::sourceOrigin) || head.contains(ClipKey::retime) || timewarpLength < 1)
-            return false;
-        timewarpFrame = timewarpLength - 1 - timewarpFrame;
+    int source = 0;
+    if (!nativeMulticam) {
+        if (head.contains(ClipKey::freeze)) {
+            source = head.value(ClipKey::freeze).toInt();
+        } else if (head.contains(ClipKey::retime)) {
+            RetimeMap map;
+            if (!map.set(head.value(ClipKey::retime).toMap()))
+                return false;
+            const auto sample = map.pictureSample(in + rel, fps(), fps(), head.value(ClipKey::frameBlend).toInt());
+            if (sample.first < 0)
+                return false;
+            source = sample.first;
+        } else {
+            // `in`/`out` of a retimed entry count timewarp frames (see RetimeEdit), so
+            // the frame under the playhead is timewarp frame in + rel, and the file
+            // frame it shows is that times the speed.
+            // A reversed clip mirrors its timewarp frames (as its markers do): frame t
+            // shows what forward frame length-1-t would. Other reversed timings are
+            // refused rather than frozen on the wrong picture.
+            int timewarpFrame = in + rel;
+            if (head.value(ClipKey::speed, 1.0).toDouble() < 0.0) {
+                const int timewarpLength = head.value(ClipKey::length).toInt();
+                if (head.contains(ClipKey::sourceOrigin) || timewarpLength < 1)
+                    return false;
+                timewarpFrame = timewarpLength - 1 - timewarpFrame;
+            }
+            source = qRound(timewarpFrame * (speed > 0.0 ? speed : 1.0));
+        }
     }
-    const int source = qRound(timewarpFrame * (speed > 0.0 ? speed : 1.0));
     QVariantMap held;
     if(nativeMulticam) {
         held=heldMulticamTiming(head,camera,fps(),head.contains(ClipKey::freeze)?head.value(ClipKey::freeze).toInt():in+rel,length);
@@ -935,7 +955,14 @@ bool Timeline::freezeFrameOn(int track, int index, int frame, int length) {
         }
         still[ClipKey::markers]=markers;
         if(head.contains(ClipKey::clipId))still[ClipKey::clipId]=QUuid::createUuid().toString(QUuid::WithoutBraces);
-    } else still.insert(ClipKey::freeze, source);
+    } else {
+        still.remove(ClipKey::retime);
+        still.remove(ClipKey::length);
+        still.remove(ClipKey::markers);
+        if (head.contains(ClipKey::clipId))
+            still.insert(ClipKey::clipId, QUuid::createUuid().toString(QUuid::WithoutBraces));
+        still.insert(ClipKey::freeze, source);
+    }
     // Shift what follows: this lane's later clips, or (V1) the
     // auto-selected tracks' clips from the frame on — an insert's ripple.
     for (int i = 0; i < clips.size(); ++i) {
@@ -959,6 +986,13 @@ bool Timeline::freezeFrameOn(int track, int index, int frame, int length) {
         after.remove(ClipKey::gapBefore);
         if (track != 0)
             after.insert(ClipKey::start, start + length);
+        if (nativeMulticam && after.contains(ClipKey::markers)) {
+            QVariantList afterMarkers;
+            for (const QVariant &mv : after.value(ClipKey::markers).toList())
+                if (mv.toMap().value(QStringLiteral("frame")).toInt() != in)
+                    afterMarkers.append(mv);
+            after.insert(ClipKey::markers, afterMarkers);
+        }
         if (head.contains(ClipKey::gapBefore)) // the blank stays before the still
             still.insert(ClipKey::gapBefore, head.value(ClipKey::gapBefore));
         still.remove(ClipKey::link); // the sound stays with the clip after it
@@ -967,6 +1001,8 @@ bool Timeline::freezeFrameOn(int track, int index, int frame, int length) {
     } else {
         const int headSource = qMax(1, rel); // timewarp frames map 1:1 onto timeline frames
         QVariantMap tail = head;
+        if (tail.contains(ClipKey::clipId))
+            tail.insert(ClipKey::clipId, QUuid::createUuid().toString(QUuid::WithoutBraces));
         head.insert(ClipKey::frames, rel);
         head.insert(ClipKey::out, qMin(out, in + headSource - 1));
         head.insert(ClipKey::fadeOut, 0);
@@ -975,6 +1011,19 @@ bool Timeline::freezeFrameOn(int track, int index, int frame, int length) {
         tail.insert(ClipKey::in, qMin(out, in + headSource));
         tail.insert(ClipKey::fadeIn, 0);
         tail.remove(ClipKey::gapBefore);
+        if (const QVariantList markers = head.value(ClipKey::markers).toList(); !markers.isEmpty()) {
+            const int splitFrame = in + headSource;
+            QVariantList headMarkers, tailMarkers;
+            for (const QVariant &mv : markers) {
+                const int mf = mv.toMap().value(QStringLiteral("frame")).toInt();
+                if (mf < splitFrame)
+                    headMarkers.append(mv);
+                else if (!nativeMulticam || mf > splitFrame)
+                    tailMarkers.append(mv);
+            }
+            head.insert(ClipKey::markers, headMarkers);
+            tail.insert(ClipKey::markers, tailMarkers);
+        }
         // Keyframes are clip-relative: the tail's re-base to its own first
         // frame, the way a blade divides them.
         auto divideKeys = [rel](QVariantMap *left, QVariantMap *right, const char *key, const char *value) {
@@ -1018,15 +1067,51 @@ bool Timeline::freezeFrameOn(int track, int index, int frame, int length) {
             if (aRel < 1 || aRel >= aFrames || trackLocked(aHead.value(ClipKey::track).toInt()))
                 break;
             const int aIn = aHead.value(ClipKey::in).toInt();
-            const int aOut = aHead.value(ClipKey::out).toInt();
             QVariantMap aTail = aHead;
-            aHead.insert(ClipKey::frames, aRel);
-            aHead.insert(ClipKey::out, qMin(aOut, aIn + aRel - 1));
-            aHead.insert(ClipKey::fadeOut, 0);
-            aTail.insert(ClipKey::start, frame + length);
-            aTail.insert(ClipKey::frames, aFrames - aRel);
-            aTail.insert(ClipKey::in, qMin(aOut, aIn + aRel));
-            aTail.insert(ClipKey::fadeIn, 0);
+            bool splitPrecisely = false;
+            if (aHead.contains(ClipKey::audioTiming)) {
+                const int num = m_profile->frame_rate_num(), den = m_profile->frame_rate_den();
+                const QVariantList parts = AudioTimeline::split(aHead, {qint64(frame) * den, num}, num, den);
+                QVariantMap shiftedTail = parts.size() == 2
+                    ? AudioTimeline::shifted(parts.at(1).toMap(), {qint64(length) * den, num}, num, den)
+                    : QVariantMap();
+                if (parts.size() == 2 && !shiftedTail.isEmpty()) {
+                    aHead = parts.at(0).toMap();
+                    aTail = std::move(shiftedTail);
+                    splitPrecisely = true;
+                } else {
+                    const int aTrack = aHead.value(ClipKey::track).toInt();
+                    aHead.remove(ClipKey::audioTiming);
+                    aTail.remove(ClipKey::audioTiming);
+                    for (int j = 0; j < clips.size(); ++j) {
+                        QVariantMap other = clips.at(j).toMap();
+                        if (other.value(ClipKey::lane).toInt() == aTrack && other.contains(ClipKey::audioTiming)) {
+                            other.remove(ClipKey::audioTiming);
+                            clips[j] = std::move(other);
+                        }
+                    }
+                }
+            }
+            if (!splitPrecisely) {
+                const int aOut = aHead.value(ClipKey::out).toInt();
+                if (aTail.contains(ClipKey::clipId))
+                    aTail.insert(ClipKey::clipId, QUuid::createUuid().toString(QUuid::WithoutBraces));
+                aHead.insert(ClipKey::frames, aRel);
+                aHead.insert(ClipKey::out, qMin(aOut, aIn + aRel - 1));
+                aHead.insert(ClipKey::fadeOut, 0);
+                aTail.insert(ClipKey::start, frame + length);
+                aTail.insert(ClipKey::frames, aFrames - aRel);
+                aTail.insert(ClipKey::in, qMin(aOut, aIn + aRel));
+                aTail.insert(ClipKey::fadeIn, 0);
+            }
+            if (const QVariantList aMarkers = aHead.value(ClipKey::markers).toList(); !aMarkers.isEmpty()) {
+                const int aCut = aIn + aRel;
+                QVariantList amHead, amTail;
+                for (const QVariant &mv : aMarkers)
+                    (mv.toMap().value(QStringLiteral("frame")).toInt() < aCut ? amHead : amTail).append(mv);
+                aHead.insert(ClipKey::markers, amHead);
+                aTail.insert(ClipKey::markers, amTail);
+            }
             const QVariantList keys = aHead.value(ClipKey::volumeKf).toList();
             if (!keys.isEmpty()) {
                 QVariantList l, r;
@@ -1037,15 +1122,15 @@ bool Timeline::freezeFrameOn(int track, int index, int frame, int length) {
             const QString fresh = newLinkId();
             aTail.insert(ClipKey::link, fresh);
             tail.insert(ClipKey::link, fresh);
-            clips[i] = aHead;
-            clips.insert(i + 1, aTail);
+            clips[i] = std::move(aHead);
+            clips.insert(i + 1, std::move(aTail));
             if (i < at)
                 ++at;
             break;
         }
-        clips[at] = head;
-        clips.insert(at + 1, still);
-        clips.insert(at + 2, tail);
+        clips[at] = std::move(head);
+        clips.insert(at + 1, std::move(still));
+        clips.insert(at + 2, std::move(tail));
     }
     return rebuild(clips, pristine);
 }
@@ -1055,6 +1140,8 @@ bool Timeline::setAudioMapAt(int track, int index, const QString &mode) {
                                       QStringLiteral("left"), QStringLiteral("right")};
     if (!known.contains(mode))
         return false;
+    if (track > 0 && track < trackCount() && !m_tracks[size_t(track)].audioEntries.isEmpty())
+        return setAudioEntry(track, index, {{QStringLiteral("audioMap"), mode.isEmpty() ? QVariant() : QVariant(mode)}});
     std::unique_ptr<edit::ClipInfo> info = clipInfoAt(track, index);
     if (!info || !info->cut)
         return false;
@@ -1087,6 +1174,8 @@ bool Timeline::setAudioMapAt(int track, int index, const QString &mode) {
 }
 
 bool Timeline::setNormalizeAt(int track, int index, bool on) {
+    if (track > 0 && track < trackCount() && !m_tracks[size_t(track)].audioEntries.isEmpty())
+        return setAudioEntry(track, index, {{QStringLiteral("normalize"), on ? QVariant(true) : QVariant()}});
     std::unique_ptr<edit::ClipInfo> info = clipInfoAt(track, index);
     if (!info || !info->cut)
         return false;
@@ -1099,14 +1188,14 @@ bool Timeline::setNormalizeAt(int track, int index, bool on) {
     if (!on)
         return true;
     // Single-pass loudness riding: EBU R128 programme level, a 3 s window,
-    // ±15 dB of reach — no analysis pass, so it works on a live timeline.
+    // ±24 dB of reach — matches sound::Mixer::normalization().
     edit::Filter f(*m_profile, "dynamic_loudness");
     if (!f.is_valid())
         return false;
     f.set("target_loudness", -23.0);
     f.set("window", 3.0);
-    f.set("max_gain", 15.0);
-    f.set("min_gain", -15.0);
+    f.set("max_gain", 24.0);
+    f.set("min_gain", -24.0);
     f.set("omavid:normalize", 1);
     cut->attach(f);
     return true;
@@ -1139,6 +1228,15 @@ bool Timeline::setPanAt(int track, int index, double pan) {
 }
 
 bool Timeline::setEqAt(int track, int index, const QString &preset) {
+    if (track > 0 && track < trackCount() && !m_tracks[size_t(track)].audioEntries.isEmpty()) {
+        static const QStringList known = {
+            QString(), QStringLiteral("bass-boost"), QStringLiteral("bass-reduce"),
+            QStringLiteral("treble-boost"), QStringLiteral("treble-reduce"),
+            QStringLiteral("voice"), QStringLiteral("hum")};
+        if (!known.contains(preset))
+            return false;
+        return setAudioEntry(track, index, {{QStringLiteral("eq"), preset.isEmpty() ? QVariant() : QVariant(preset)}});
+    }
     std::unique_ptr<edit::ClipInfo> info = clipInfoAt(track, index);
     if (!info)
         return false;
@@ -1170,7 +1268,9 @@ QStringList Timeline::bypassableKeys() {
 
 bool Timeline::setBypassAt(int track, int index, const QString &key, bool bypass) {
     if(track>0 && track<trackCount() && !m_tracks[size_t(track)].audioEntries.isEmpty()) {
-        if(key!="level" || index<0 || index>=trackClipCount(track))return false;
+        static const QStringList audioBypassKeys = {
+            QStringLiteral("level"), QStringLiteral("eq"), QStringLiteral("audioMap"), QStringLiteral("normalize")};
+        if(!audioBypassKeys.contains(key) || index<0 || index>=trackClipCount(track))return false;
         auto keys=m_tracks[size_t(track)].audioEntries[index].toMap().value("bypass").toStringList();
         keys.removeAll(key);if(bypass)keys.append(key);
         return setAudioEntry(track,index,{{"bypass",keys}});
@@ -1380,7 +1480,7 @@ bool Timeline::setEditProperties(int track, int index, const QVariantMap &patch)
         e[ClipKey::editKeys] = normal;
         QStringList order;
         for (const auto &key : e.value(ClipKey::effectOrder).toStringList()) {
-            if (!bypassableKeys().contains(key) || order.contains(key))
+            if ((key != QStringLiteral("effects") && !bypassableKeys().contains(key)) || order.contains(key))
                 return false;
             order << key;
         }

@@ -66,7 +66,7 @@ Rectangle {
             color: root.proxyReady ? Theme.textSecondary : Theme.warning
             font.pixelSize: Theme.fsLabel
             HoverHandler { id: proxyHover }
-            C.ToolTip.visible: proxyHover.hovered
+            C.ToolTip.visible: proxyHover.hovered && root.proxyDetails !== ""
             C.ToolTip.delay: 450
             C.ToolTip.text: root.proxyDetails
             Accessible.description: root.proxyDetails

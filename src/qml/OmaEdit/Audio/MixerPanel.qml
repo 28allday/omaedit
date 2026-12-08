@@ -36,6 +36,8 @@ Rectangle {
     signal busEdited(string busId, string key, var value)
     signal insertOpened(int track, int fxIndex)
     signal insertAddRequested(int track)
+    signal tabSelected(int index)
+    signal compactToggled(bool compact)
 
     color: Theme.panelBg
 
@@ -57,14 +59,14 @@ Rectangle {
         tabs: [qsTr("Mixer"), qsTr("Effects"), qsTr("ADR"), qsTr("Loudness")]
         tabPrefix: "mixerTab:"
         currentIndex: root.currentTab
-        onActivated: index => root.currentTab = index
+        onActivated: index => { root.currentTab = index; root.tabSelected(index) }
         Connections { target: root; function onCurrentTabChanged() { header.currentIndex = root.currentTab } }
         IconButton {
             objectName: "mixerStripSize"
             visible: root.currentTab === 0
             iconName: root.compact ? "maximize" : "minimize"
             text: root.compact ? qsTr("Expand mixer strips") : qsTr("Compact mixer strips")
-            onClicked: root.compact = !root.compact
+            onClicked: { const next = !root.compact; root.compact = next; root.compactToggled(next) }
         }
     }
 

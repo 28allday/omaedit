@@ -194,6 +194,7 @@ PlayerWorker::Probed PlayerWorker::probeClip(const QString &path) {
 void PlayerWorker::importClip(const QString &path) {
     auto import = std::make_shared<Import>();
     import->path = path;
+    import->generation = m_projectGeneration;
     m_imports.append(import);
     m_probePool.start([this, import] {
         import->result = probeClip(import->path);
@@ -204,6 +205,8 @@ void PlayerWorker::importClip(const QString &path) {
 void PlayerWorker::announceImports() {
     while (!m_imports.isEmpty() && m_imports.first()->done) {
         const std::shared_ptr<Import> import = m_imports.takeFirst();
+        if (import->generation != m_projectGeneration)
+            continue;
         const Probed &probed = import->result;
         emit clipImported(probed.ok, import->path, probed.meta, probed.thumbnail);
         if (!probed.ok)
@@ -261,6 +264,11 @@ void PlayerWorker::closePreview() {
         return;
     setSpeed(0.0);
     m_sourceMode = false;
+    // Release decoders and engine resources when source preview is closed and
+    // not ganged. m_previewPath/m_previewPos stay remembered so turning gang
+    // mode on afterwards can reopen the same source cleanly.
+    if (!m_mediaGang)
+        m_preview.close();
     // A half-decoded source strip is useless once the preview is gone.
     for (int i = m_stripJobs.size() - 1; i >= 0; --i)
         if (!m_stripJobs.at(i).sourcePath.isEmpty())

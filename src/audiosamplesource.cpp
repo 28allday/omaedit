@@ -48,6 +48,8 @@ struct Decoder {
     int sourceRate = 0, sourceChannels = 0;
     int stream = -1, cacheRate = 0, cacheChannels = 0;
     qint64 cacheFirst = 0;
+    bool streamValid = false, streamDraining = false, streamReceivedSamples = false;
+    qint64 streamInputAt = 0, streamProduced = 0;
     qint64 originSample = 0, audioEnd = 0, timestampTolerance = 0;
     bool knownAudioEnd = false;
     QVector<int> channelMap;
@@ -255,158 +257,280 @@ struct Decoder {
         if (swr_init(resample)<0) return fail(QT_TRANSLATE_NOOP("AudioSampleSource","Could not prepare sound sample conversion."));
         return true;
     }
-    bool fillLinear(qint64 anchor, qint64 target, int frequency, int channels) {
-        const qint64 needed = av_rescale_rnd(target,codec->sample_rate,frequency,AV_ROUND_UP)+64;
-        if (!prepareConversion(frequency,channels,AV_SAMPLE_FMT_FLT)) return false;
-        qint64 at = anchor*codec->sample_rate;
-        const int sourceChannels = codec->ch_layout.nb_channels;
+    void appendConverted(const float *src, int converted, qint64 total, qint64 maxEnd, int channels,
+                         qint64 &produced, bool &truncated) {
+        if (converted <= 0) return;
+        const qint64 keepFrom = std::max(produced, cacheFirst);
+        const qint64 keepTo = std::min({produced + converted, total, maxEnd});
+        if (keepFrom < keepTo) {
+            const qint64 n = keepTo - keepFrom;
+            const auto before = cache.size();
+            cache.resize(before + n * channels);
+            std::copy_n(src + (keepFrom - produced) * channels, n * channels, cache.data() + before);
+        }
+        if (produced + converted > keepTo && keepTo < total) truncated = true;
+        produced += converted;
+    }
+    bool fillLinear(qint64 anchor, qint64 target, qint64 total, qint64 maxEnd, int frequency, int channels,
+                    bool continuing, qint64 &produced) {
+        const qint64 needed = av_rescale_rnd(target, codec->sample_rate, frequency, AV_ROUND_UP) + 64;
+        qint64 at = continuing ? streamInputAt : anchor * codec->sample_rate;
+        if (!continuing) {
+            if (!prepareConversion(frequency, channels, AV_SAMPLE_FMT_FLT)) return false;
+            produced = anchor * frequency;
+        }
+        const int srcChannels = codec->ch_layout.nb_channels;
         const qint64 length = chunkLength();
         qint64 streamEnd = -1;  // where the stream's sound ends, once a chunk has shown it
+        bool truncated = false;
         QVector<float> block;
-        while (cacheFirst+cache.size()/channels < target) {
+        while (produced < target) {
             if (RenderScope::cancelled()) return false;
-            const int count = int(qMin<qint64>(4096,qMax<qint64>(0,std::llround(duration*codec->sample_rate)-at)));
+            const int count = int(qMin<qint64>(4096, qMax<qint64>(0, std::llround(duration * codec->sample_rate) - at)));
             // The recorded part of this block, chunk by chunk; the rest is silence.
-            block.fill(0.f,count*sourceChannels);
-            const qint64 last = knownAudioEnd ? std::min(at+count,audioEnd) : at+count;
+            block.fill(0.f, count * srcChannels);
+            const qint64 last = knownAudioEnd ? std::min(at + count, audioEnd) : at + count;
             for (qint64 position = at; position < last && streamEnd < 0;) {
-                const Chunk *part = chunk(position/length);
+                const Chunk *part = chunk(position / length);
                 if (!part) return false;
-                const qint64 offset = position-part->index*length, n = std::min(last-position,part->samples-offset);
+                const qint64 offset = position - part->index * length, n = std::min(last - position, part->samples - offset);
                 if (n > 0) {
-                    std::copy_n(part->pcm.constData()+offset*sourceChannels,n*sourceChannels,block.data()+(position-at)*sourceChannels);
+                    std::copy_n(part->pcm.constData() + offset * srcChannels, n * srcChannels, block.data() + (position - at) * srcChannels);
                     position += n;
                 }
-                if (part->ended && position >= part->index*length+part->samples) streamEnd = std::max<qint64>(position,part->index*length+part->samples);
+                if (part->ended && position >= part->index * length + part->samples) streamEnd = std::max<qint64>(position, part->index * length + part->samples);
                 else if (n <= 0) break;
             }
-            if (streamEnd >= 0 && streamEnd < needed && knownAudioEnd && streamEnd+timestampTolerance < audioEnd)
-                return fail(QT_TRANSLATE_NOOP("AudioSampleSource","The source ended before its declared sound interval."));
+            if (streamEnd >= 0 && streamEnd < needed && knownAudioEnd && streamEnd + timestampTolerance < audioEnd)
+                return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "The source ended before its declared sound interval."));
             const auto *input = reinterpret_cast<const uint8_t *>(block.constData());
-            QVector<float> output(qMax(32,swr_get_out_samples(resample,count))*channels);
+            QVector<float> output(qMax(32, swr_get_out_samples(resample, count)) * channels);
             auto *data = reinterpret_cast<uint8_t *>(output.data());
-            const int converted = swr_convert(resample,&data,output.size()/channels,count ? &input : nullptr,count);
-            if (converted < 0) return fail(QT_TRANSLATE_NOOP("AudioSampleSource","Could not convert the source sound samples."));
-            const qint64 keep = qMin<qint64>(converted,target-cacheFirst-cache.size()/channels);
-            const auto before = cache.size(); cache.resize(before+keep*channels);
-            std::copy_n(output.constData(),keep*channels,cache.data()+before);
+            const int converted = swr_convert(resample, &data, output.size() / channels, count ? &input : nullptr, count);
+            if (converted < 0) return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "Could not convert the source sound samples."));
+            appendConverted(output.constData(), converted, total, maxEnd, channels, produced, truncated);
             at += count;
             if (!count && !converted) break;
         }
+        streamValid = !truncated && streamEnd < 0 && sourceRate == frequency && produced < total;
+        streamInputAt = at;
+        streamProduced = produced;
         return true;
     }
     bool fill(qint64 first, int needed, int frequency, int channels) {
+        const qint64 total = std::llround(duration * frequency);
+        const qint64 frameBytes = qint64(channels) * qint64(sizeof(float));
+        if (cacheByteLimit > 0 && (__int128)needed * frameBytes > cacheByteLimit) {
+            streamValid = false;
+            cache.clear();
+            return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "The decoded sound cache reached its size limit."));
+        }
+        const qint64 maxCacheFrames = cacheByteLimit > 0 ? cacheByteLimit / frameBytes : LLONG_MAX / 4;
+        const qint64 cacheEnd = cacheFirst + cache.size() / channels;
+        const bool canContinue = streamValid && resample && cacheRate == frequency && cacheChannels == channels
+                                 && streamProduced == cacheEnd && first >= cacheFirst && first <= cacheEnd + 2 * frequency
+                                 && (!linear || sourceRate == frequency);
+        if (canContinue) {
+            const qint64 drop = first - cacheFirst;
+            const qint64 keepBehind = cacheByteLimit > 0 ? 0 : std::min<qint64>(drop, frequency / 4);
+            const qint64 removeFrames = std::min<qint64>(std::max<qint64>(0, drop - keepBehind), cache.size() / channels);
+            if (removeFrames > 0) {
+                cache.remove(0, removeFrames * channels);
+                cacheFirst += removeFrames;
+            }
+            if (cache.isEmpty()) cacheFirst = std::max(streamProduced, first - keepBehind);
+            qint64 target = std::min<qint64>(total, std::max(first + needed, cacheEnd + 2 * frequency));
+            if (cacheByteLimit > 0) {
+                if (first + needed > cacheFirst + maxCacheFrames) {
+                    // Drop remaining lookback so [first, first + needed) fits inside the limit.
+                    const qint64 extra = std::min<qint64>(first - cacheFirst, cache.size() / channels);
+                    if (extra > 0) { cache.remove(0, extra * channels); cacheFirst += extra; }
+                    if (cache.isEmpty()) cacheFirst = std::max(streamProduced, first);
+                }
+                target = std::min(target, std::min(total, cacheFirst + maxCacheFrames));
+            }
+            const qint64 maxEnd = cacheByteLimit > 0 ? std::min(total, cacheFirst + maxCacheFrames) : total;
+            qint64 produced = streamProduced;
+            if (linear) {
+                if (!fillLinear(0, target, total, maxEnd, frequency, channels, true, produced)) {
+                    streamValid = false; cache.clear(); return false;
+                }
+                return true;
+            }
+            if (!decodeSequential(target, total, maxEnd, frequency, channels, produced)) {
+                streamValid = false; cache.clear(); return false;
+            }
+            return true;
+        }
+
+        streamValid = false;
         cache.clear(); cacheRate = frequency; cacheChannels = channels;
         // Start conversion on an integral second, one second before the needed
         // samples. This retains the resampling phase on random seeks and gives
         // both the codec and resampler preroll. No video-frame quantization.
-        const qint64 anchor = std::max<qint64>(0,first/frequency-1);
-        cacheFirst = anchor*frequency;
-        const qint64 target = std::min<qint64>(std::llround(duration*frequency),
-            std::max(first+needed,cacheFirst+2*frequency));
+        const qint64 anchor = std::max<qint64>(0, first / frequency - 1);
+        const qint64 idealFirst = anchor * frequency;
+        qint64 target = std::min<qint64>(total, std::max(first + needed, idealFirst + 2 * frequency));
+        if (cacheByteLimit > 0 && target - idealFirst > maxCacheFrames) {
+            cacheFirst = first;
+            target = std::min<qint64>(total, std::min(first + maxCacheFrames, std::max(first + needed, first + 2 * frequency)));
+        } else {
+            cacheFirst = idealFirst;
+        }
+        const qint64 maxEnd = cacheByteLimit > 0 ? std::min(total, cacheFirst + maxCacheFrames) : total;
         // A movie can continue long after this sound stream. Seeking the sound
         // demuxer beyond its end is unnecessary and may be rejected by it.
-        if (knownAudioEnd && anchor*codec->sample_rate>=audioEnd) {
-            cache.fill(0.f,(target-cacheFirst)*channels); return true;
+        if (knownAudioEnd && anchor * codec->sample_rate >= audioEnd) {
+            cache.fill(0.f, (target - cacheFirst) * channels);
+            return true;
         }
-        if (linear) return fillLinear(anchor,target,frequency,channels);
+        qint64 produced = idealFirst;
+        if (linear) {
+            if (!fillLinear(anchor, target, total, maxEnd, frequency, channels, false, produced)) {
+                streamValid = false; cache.clear(); return false;
+            }
+            return true;
+        }
         const auto *track = file->streams[stream];
         // Stateful AAC streams use the chunked path above, including their
         // pre-zero priming packets. Other sources seek on the shared movie clock.
-        const auto timestamp = av_rescale_q(originSample+std::max<qint64>(0,anchor-1)*codec->sample_rate,{1,codec->sample_rate},track->time_base);
-        if (av_seek_frame(file,stream,timestamp,AVSEEK_FLAG_BACKWARD) < 0)
-            return fail(QT_TRANSLATE_NOOP("AudioSampleSource","Could not seek the source sound."));
+        const auto timestamp = av_rescale_q(originSample + std::max<qint64>(0, anchor - 1) * codec->sample_rate, {1, codec->sample_rate}, track->time_base);
+        if (av_seek_frame(file, stream, timestamp, AVSEEK_FLAG_BACKWARD) < 0)
+            return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "Could not seek the source sound."));
         avcodec_flush_buffers(codec); av_packet_unref(packet); av_frame_unref(frame);
-        if (!prepareConversion(frequency,channels,codec->sample_fmt)) return false;
-        qint64 inputAt = anchor*codec->sample_rate;
-        bool draining = false, receivedSamples = false;
-        while (cacheFirst+cache.size()/channels < target) {
+        if (!prepareConversion(frequency, channels, codec->sample_fmt)) return false;
+        streamInputAt = anchor * codec->sample_rate;
+        streamDraining = false;
+        streamReceivedSamples = false;
+        streamProduced = produced;
+        if (!decodeSequential(target, total, maxEnd, frequency, channels, produced)) {
+            streamValid = false; cache.clear(); return false;
+        }
+        return true;
+    }
+    bool decodeSequential(qint64 target, qint64 total, qint64 maxEnd, int frequency, int channels, qint64 &produced) {
+        (void)frequency;
+        const auto *track = file->streams[stream];
+        qint64 inputAt = streamInputAt;
+        bool draining = streamDraining;
+        bool receivedSamples = streamReceivedSamples;
+        bool truncated = false;
+        bool eofReached = false;
+        bool droppedFrame = false;
+        while (produced < target) {
             if (RenderScope::cancelled()) return false;
-            const int result = avcodec_receive_frame(codec,frame);
+            const int result = avcodec_receive_frame(codec, frame);
             if (result == AVERROR(EAGAIN)) {
-                if (draining) return fail(QT_TRANSLATE_NOOP("AudioSampleSource","The sound decoder did not finish its sample interval."));
+                if (draining) return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "The sound decoder did not finish its sample interval."));
                 int read;
                 do {
                     if (RenderScope::cancelled()) return false;
-                    av_packet_unref(packet); read = av_read_frame(file,packet);
+                    av_packet_unref(packet); read = av_read_frame(file, packet);
                 } while (read >= 0 && packet->stream_index != stream);
                 if (read < 0 && read != AVERROR_EOF)
-                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource","Could not read the source sound packets."));
+                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "Could not read the source sound packets."));
                 draining = read == AVERROR_EOF;
-                if (avcodec_send_packet(codec,draining ? nullptr : packet) < 0)
-                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource","Could not decode the source sound packets."));
+                if (avcodec_send_packet(codec, draining ? nullptr : packet) < 0)
+                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "Could not decode the source sound packets."));
                 continue;
             }
             if (result < 0 && result != AVERROR_EOF)
-                return fail(QT_TRANSLATE_NOOP("AudioSampleSource","Could not decode the source sound samples."));
+                return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "Could not decode the source sound samples."));
             const uint8_t **input = nullptr;
             QVector<const uint8_t *> planes;
             int available = 0;
             if (result >= 0) {
                 if (frame->sample_rate != codec->sample_rate || frame->format != codec->sample_fmt
-                    || av_channel_layout_compare(&frame->ch_layout,&codec->ch_layout))
-                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource","The source sound format changed during decoding."));
+                    || av_channel_layout_compare(&frame->ch_layout, &codec->ch_layout)) {
+                    av_frame_unref(frame);
+                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "The source sound format changed during decoding."));
+                }
                 const qint64 pts = frame->best_effort_timestamp;
-                if (pts == AV_NOPTS_VALUE)
-                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource","The source sound lacks sample timing for precise seeking."));
-                qint64 begin = av_rescale_q(pts,track->time_base,{1,codec->sample_rate})-originSample;
-                if (std::abs(begin-inputAt)<=timestampTolerance) begin = inputAt;
-                if (receivedSamples && begin<inputAt)
-                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource","The source sound has a discontinuous sample interval."));
-                if (begin+frame->nb_samples <= inputAt) { av_frame_unref(frame); continue; }
-                if (begin > inputAt && !appendSilence(begin-inputAt,target,channels)) return false;
-                if (cacheFirst+cache.size()/channels>=target) { av_frame_unref(frame); break; }
-                inputAt = std::max(inputAt,begin);
-                const int skip = int(inputAt-begin); available = frame->nb_samples-skip;
+                if (pts == AV_NOPTS_VALUE) {
+                    av_frame_unref(frame);
+                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "The source sound lacks sample timing for precise seeking."));
+                }
+                qint64 begin = av_rescale_q(pts, track->time_base, {1, codec->sample_rate}) - originSample;
+                if (std::abs(begin - inputAt) <= timestampTolerance) begin = inputAt;
+                if (receivedSamples && begin < inputAt) {
+                    av_frame_unref(frame);
+                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "The source sound has a discontinuous sample interval."));
+                }
+                if (begin + frame->nb_samples <= inputAt) { av_frame_unref(frame); continue; }
+                if (begin > inputAt) {
+                    const qint64 gap = begin - inputAt;
+                    const bool allowEarly = cacheByteLimit > 0 || gap > qint64(codec->sample_rate) * 4;
+                    bool stoppedEarly = false;
+                    if (!appendSilence(gap, target, total, maxEnd, channels, produced, truncated, allowEarly, stoppedEarly)) {
+                        av_frame_unref(frame);
+                        return false;
+                    }
+                    if (stoppedEarly || (allowEarly && produced >= target)) {
+                        droppedFrame = true;
+                        av_frame_unref(frame);
+                        break;
+                    }
+                }
+                inputAt = std::max(inputAt, begin);
+                const int skip = int(inputAt - begin); available = frame->nb_samples - skip;
                 const bool planar = av_sample_fmt_is_planar(codec->sample_fmt);
                 const int bytes = av_get_bytes_per_sample(codec->sample_fmt);
                 for (int ch = 0; ch < (planar ? codec->ch_layout.nb_channels : 1); ++ch)
-                    planes.append(frame->extended_data[ch]+qsizetype(skip)*bytes*(planar ? 1 : codec->ch_layout.nb_channels));
+                    planes.append(frame->extended_data[ch] + qsizetype(skip) * bytes * (planar ? 1 : codec->ch_layout.nb_channels));
                 input = planes.data();
-                if (knownAudioEnd) available = int(qMax<qint64>(0,qMin<qint64>(available,audioEnd-inputAt)));
+                if (knownAudioEnd) available = int(qMax<qint64>(0, qMin<qint64>(available, audioEnd - inputAt)));
                 inputAt += available;
-                receivedSamples = receivedSamples || available>0;
+                receivedSamples = receivedSamples || available > 0;
             } else {
-                if (knownAudioEnd && inputAt+timestampTolerance < audioEnd)
-                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource","The source ended before its declared sound interval."));
-                const qint64 tail = std::llround(duration*codec->sample_rate)-inputAt;
-                if (tail>0 && !appendSilence(tail,target,channels)) return false;
-                inputAt += qMax<qint64>(0,tail);
+                eofReached = true;
+                if (knownAudioEnd && inputAt + timestampTolerance < audioEnd)
+                    return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "The source ended before its declared sound interval."));
+                const qint64 tail = std::llround(duration * codec->sample_rate) - inputAt;
+                bool stoppedEarly = false;
+                if (tail > 0 && !appendSilence(tail, target, total, maxEnd, channels, produced, truncated, true, stoppedEarly))
+                    return false;
+                inputAt += qMax<qint64>(0, tail);
             }
-            const int capacity = swr_get_out_samples(resample,available);
-            QVector<float> output(qMax(capacity,32)*channels);
+            const int capacity = swr_get_out_samples(resample, available);
+            QVector<float> output(qMax(capacity, 32) * channels);
             auto *data = reinterpret_cast<uint8_t *>(output.data());
-            const int converted = swr_convert(resample,&data,output.size()/channels,input,available);
-            if (converted < 0) return fail(QT_TRANSLATE_NOOP("AudioSampleSource","Could not convert the source sound samples."));
-            const qint64 keep = std::min<qint64>(converted,target-cacheFirst-cache.size()/channels);
-            const auto before = cache.size(); cache.resize(before+keep*channels);
-            std::copy_n(output.constData(),keep*channels,cache.data()+before);
+            const int converted = swr_convert(resample, &data, output.size() / channels, input, available);
+            if (converted < 0) {
+                av_frame_unref(frame);
+                return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "Could not convert the source sound samples."));
+            }
+            appendConverted(output.constData(), converted, total, maxEnd, channels, produced, truncated);
             av_frame_unref(frame);
             if (result == AVERROR_EOF && converted == 0) break;
         }
+        streamInputAt = inputAt;
+        streamDraining = draining;
+        streamReceivedSamples = receivedSamples;
+        streamProduced = produced;
+        streamValid = !eofReached && !droppedFrame && !truncated && produced < total;
         return true;
     }
-    bool appendSilence(qint64 samples, qint64 target, int channels) {
-        const int sourceChannels = codec->ch_layout.nb_channels;
+    bool appendSilence(qint64 samples, qint64 target, qint64 total, qint64 maxEnd, int channels,
+                       qint64 &produced, bool &truncated, bool allowEarly, bool &stoppedEarly) {
+        const int srcChannels = codec->ch_layout.nb_channels;
         const bool planar = av_sample_fmt_is_planar(codec->sample_fmt);
         const int sampleBytes = av_get_bytes_per_sample(codec->sample_fmt);
-        QByteArray silence(4096*sourceChannels*sampleBytes,0);
+        QByteArray silence(4096 * srcChannels * sampleBytes, 0);
         // Unsigned 8-bit PCM is centred at 128.
-        if (codec->sample_fmt==AV_SAMPLE_FMT_U8 || codec->sample_fmt==AV_SAMPLE_FMT_U8P) silence.fill(char(128));
+        if (codec->sample_fmt == AV_SAMPLE_FMT_U8 || codec->sample_fmt == AV_SAMPLE_FMT_U8P) silence.fill(char(128));
         QVector<const uint8_t *> planes;
-        for (int ch=0;ch<(planar ? sourceChannels : 1);++ch)
-            planes.append(reinterpret_cast<const uint8_t *>(silence.constData())+(planar ? ch*4096*sampleBytes : 0));
-        const qint64 limit = target-cacheFirst;
-        while (samples>0 && cache.size()/channels<limit) {
+        for (int ch = 0; ch < (planar ? srcChannels : 1); ++ch)
+            planes.append(reinterpret_cast<const uint8_t *>(silence.constData()) + (planar ? ch * 4096 * sampleBytes : 0));
+        while (samples > 0) {
+            if (allowEarly && produced >= target) { stoppedEarly = true; break; }
             if (RenderScope::cancelled()) return false;
-            const int count = int(qMin<qint64>(4096,samples));
-            QVector<float> output(qMax(32,swr_get_out_samples(resample,count))*channels);
+            const int count = int(qMin<qint64>(4096, samples));
+            QVector<float> output(qMax(32, swr_get_out_samples(resample, count)) * channels);
             auto *data = reinterpret_cast<uint8_t *>(output.data());
-            const int converted = swr_convert(resample,&data,output.size()/channels,planes.data(),count);
-            if (converted<0) return fail(QT_TRANSLATE_NOOP("AudioSampleSource","Could not convert the source sound samples."));
-            const auto keep = qMin<qint64>(converted,limit-cache.size()/channels);
-            const auto before = cache.size(); cache.resize(before+keep*channels);
-            std::copy_n(output.constData(),keep*channels,cache.data()+before); samples-=count;
+            const int converted = swr_convert(resample, &data, output.size() / channels, planes.data(), count);
+            if (converted < 0) return fail(QT_TRANSLATE_NOOP("AudioSampleSource", "Could not convert the source sound samples."));
+            appendConverted(output.constData(), converted, total, maxEnd, channels, produced, truncated);
+            samples -= count;
         }
         return true;
     }

@@ -153,16 +153,27 @@ ApplicationWindow {
     function multicamIdOf(entry) {
         if (entry === undefined || entry === null || entry.mcam === undefined || entry.mcam === "")
             return ""
-        var id = JSON.parse(entry.mcam).id
-        return id === undefined ? "" : String(id)
+        try {
+            var mc = JSON.parse(entry.mcam)
+            return mc && mc.id !== undefined ? String(mc.id) : ""
+        } catch (e) {
+            return ""
+        }
     }
     // A multicam clip's block reads "⧉ <angle>" so the cut is legible.
     function mcamAngleName(entry) {
-        if (entry === undefined || entry.mcam === undefined || entry.mcam === "")
-            return entry !== undefined ? entry.name : ""
-        var mc = JSON.parse(entry.mcam)
-        var a = entry.mcamAngle !== undefined ? entry.mcamAngle : 0
-        var angle = a < mc.angles.length ? mc.angles[a].name : entry.name
+        if (entry === undefined || entry === null)
+            return ""
+        if (entry.mcam === undefined || entry.mcam === "")
+            return entry.name !== undefined ? entry.name : ""
+        var angle = entry.name !== undefined ? entry.name : ""
+        try {
+            var mc = JSON.parse(entry.mcam)
+            var a = entry.mcamAngle !== undefined ? entry.mcamAngle : 0
+            if (mc && Array.isArray(mc.angles) && a >= 0 && a < mc.angles.length && mc.angles[a] && mc.angles[a].name !== undefined)
+                angle = mc.angles[a].name
+        } catch (e) {
+        }
         // (Timeline::noFootagePath: a stretch the angle has no footage for.)
         return "⧉ " + (entry.path === "color:#ff000000" ? qsTr("%1 — no footage").arg(angle) : angle)
     }
@@ -286,6 +297,8 @@ ApplicationWindow {
             win.timelineRangeOut = -1
             win.precisionBoundary = -1
             win.videoAnimIndex = -1
+            win.keyPick = null
+            win.maskEditUid = ""
         }
     }
     property int selectedEdge: -1 // 0 = in point, 1 = out point, -1 = whole clip
@@ -557,8 +570,9 @@ ApplicationWindow {
     }
     // The active timeline tool. Trim is the engine's ripple-trim flag (T);
     // the rest are pure UI modes over the same blocks: select, blade (click
-    // a clip to cut it there), slip (drag a clip's content), hand (drag the
-    // view), zoom (click in / Alt-click out). Slide is not built.
+    // a clip to cut it there), slip (drag a clip's content), slide (shift a
+    // clip between its neighbours), hand (drag the view), zoom (click in /
+    // Alt-click out).
     property string toolMode: "select"
     readonly property string tool: backend.rippleTrim ? "trim" : toolMode
     function setTool(name) {
@@ -978,7 +992,7 @@ ApplicationWindow {
         diskLow: backend.volumes.diskLow
         onTasksRequested: Ui.Commands.trigger("view.tasks")
         onPlaybackRequested: Ui.Commands.trigger("view.playback")
-        playbackText: backend.playing ? Math.round(Number(backend.playbackStats.displayedFps)) + " fps · " + backend.playbackStats.dropped + " dropped" : qsTr("Viewer")
+        playbackText: backend.playing ? qsTr("%1 fps · %2 dropped").arg(Math.round(Number(backend.playbackStats.displayedFps))).arg(backend.playbackStats.dropped) : qsTr("Viewer")
         playbackWarning: backend.playing && backend.playbackStats.dropped > 0
         resolution: backend.hasVideo ? backend.videoWidth + "\u00d7" + backend.videoHeight : ""
         frameRate: backend.hasVideo ? win.fpsLabel(backend.fps) : ""
@@ -1096,7 +1110,16 @@ ApplicationWindow {
         // changes (connectedSelection's scope), which happens before the new
         // clips are shown. This arrives after them, and clearing here undid a
         // selection made in the first moment after a project opened.
-        function onProjectPlaybackReset() { win.timelineRangeIn = -1; win.timelineRangeOut = -1; win.selectedLibraryIndex = -1 }
+        function onProjectPlaybackReset() {
+            win.timelineRangeIn = -1
+            win.timelineRangeOut = -1
+            win.selectedLibraryIndex = -1
+            win.keyPick = null
+            win.maskEditUid = ""
+            win.timelineHistory = []
+            win.timelineHistoryAt = -1
+            win.noteTimelineOpened()
+        }
         function onRecentProjectMissing(path) { missingProjectDialog.openFor(path) }
         function onProjectSaveFinished(ok) {
             if (win.closeAfterSave && ok && !backend.dirty) backend.closeProject()

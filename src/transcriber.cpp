@@ -15,6 +15,7 @@
 #include <QHash>
 #include <QSet>
 #include <QThread>
+#include <atomic>
 #ifdef Q_OS_LINUX
 #include <sched.h>
 #endif
@@ -71,6 +72,7 @@ void Transcriber::abandon() {
     if (m_process) {
         m_process->disconnect(this);
         m_process->kill();
+        m_process->waitForFinished(2000);
         QFile::remove(m_wav); QFile::remove(m_base + QStringLiteral(".json")); // its work files, of no use now
     }
 }
@@ -227,7 +229,11 @@ void Transcriber::start(int index, const QString &path, const QString &libraryId
     const QString key = QStringLiteral("%1|%2|%3").arg(path).arg(info.size()).arg(info.lastModified().toMSecsSinceEpoch());
     const QString hash = QString::fromLatin1(
         QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha1).toHex().left(16));
-    m_base = dir.absoluteFilePath(QStringLiteral("clip-%1").arg(hash));
+    static std::atomic<quint64> counter{0};
+    m_base = dir.absoluteFilePath(QStringLiteral("clip-%1-%2-%3")
+                                      .arg(hash)
+                                      .arg(QCoreApplication::applicationPid())
+                                      .arg(++counter));
     m_wav = m_base + QStringLiteral(".wav");
     m_stderr.clear();
     QFile::remove(m_base + QStringLiteral(".json"));
@@ -324,7 +330,18 @@ void Transcriber::textStage(bool onCpu) {
     connect(m_process.get(), &QProcess::finished, this, [this, gpu](int code, QProcess::ExitStatus status) {
         QFile json(m_base + QStringLiteral(".json"));
         if (status != QProcess::NormalExit || code != 0 || !json.open(QIODevice::ReadOnly)) {
-            if (gpu >= 0) { // the processor always works: the GPU's driver may not
+            const QString lower = m_stderr.toLower();
+            const bool deterministic = status == QProcess::NormalExit && code != 0
+                && (m_stderr.contains(QStringLiteral("GGML_ASSERT(device)"))
+                    || m_stderr.contains(QStringLiteral("ggml_backend_load_best"))
+                    || lower.contains(QStringLiteral("unknown language"))
+                    || lower.contains(QStringLiteral("invalid language"))
+                    || lower.contains(QStringLiteral("unknown argument"))
+                    || lower.contains(QStringLiteral("invalid argument"))
+                    || lower.contains(QStringLiteral("failed to open"))
+                    || lower.contains(QStringLiteral("no such file"))
+                    || lower.contains(QStringLiteral("failed to initialize whisper context")));
+            if (gpu >= 0 && !deterministic) { // the processor always works: the GPU's driver may not
                 emit message(tr("AI · whisper stopped on the GPU; transcribing on the processor instead…"));
                 textStage(true);
                 return;

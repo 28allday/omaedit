@@ -1,6 +1,7 @@
 #include "agentcli.h"
 #include "agentskill.h"
 #include "backend.h"
+#include "captionformats.h"
 #include "colourpipeline.h"
 #include "exportspec.h"
 #include "hardwareprobe.h"
@@ -14,6 +15,7 @@
 #include "engines.h"
 #include "thumbnailprovider.h"
 #include <QCommandLineParser>
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDeadlineTimer>
 #include <QDir>
@@ -35,11 +37,81 @@
 #include <QTimer>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
+#include <fcntl.h>
 #include <tuple>
 #include <unistd.h>
 
+extern "C" {
+static volatile sig_atomic_t g_signalPipeWrite = -1;
+static void omaeditServeSignalHandler(int sig) noexcept {
+  const int fd = int(g_signalPipeWrite);
+  if (fd >= 0) {
+    const char byte = char(sig);
+    const ssize_t ignored = ::write(fd, &byte, 1);
+    (void)ignored;
+  }
+}
+}
+
 namespace {
+void configureParser(QCommandLineParser &parser) {
+  parser.setApplicationDescription(
+      "OmaEdit agent CLI — JSON results on stdout; diagnostics and progress on "
+      "stderr.\n\n"
+      "Commands:\n"
+      "  new PROJECT            create a project (--timeline, --settings)\n"
+      "  inspect PROJECT        report the project's state\n"
+      "  apply PROJECT          run an --ops batch; save with --output or "
+      "--in-place\n"
+      "  call PROJECT OP        run one operation with --args\n"
+      "  export PROJECT         render to --output (--spec, --preset)\n"
+      "  frame PROJECT          save --frame N of the timeline to --output\n"
+      "  ops [FILTER]           operation catalogue\n"
+      "  defaults               project/timeline/grade/render/audio templates\n"
+      "  serve [PROJECT]        JSON-lines session on stdin/stdout\n"
+      "  guide                  the complete manual as JSON text\n"
+      "  skill [--link [--force]]  report or register the agent skill; "
+      "--force backs up conflicting entries first\n\n"
+      "Run `omaedit guide` for the full manual and `omaedit ops` for every "
+      "operation.");
+  parser.addHelpOption();
+  parser.addVersionOption();
+  parser.addPositionalArgument("command", "CLI command (see above)");
+  parser.addPositionalArgument("arguments",
+                               "Project path, operation or catalogue filter",
+                               "[arguments...]");
+  const QList<QPair<QString, QString>> described = {
+      {"output", "Destination: saved project (apply/call), video (export) or "
+                 "PNG/EXR image (frame)."},
+      {"ops", "JSON array of requests for apply: a file path, or - for "
+              "stdin."},
+      {"args", "Operation arguments for call: inline JSON object or "
+               "@file.json."},
+      {"spec", "Render settings for export: JSON object or @file.json (see "
+               "defaults)."},
+      {"settings", "Project and first-timeline settings for new: JSON object "
+                   "or @file.json."},
+      {"preset", "Render preset ID for export."},
+      {"timeline", "Name of the first timeline new creates; omit it for a "
+                   "media-only project."},
+      {"frame", "Timeline frame number for frame."},
+      {"state-dir", "CLI settings, queue, cache and recovery folder "
+                    "(default ~/.local/share/omaedit/cli)."},
+      {"timeout", "Per-operation wait limit in milliseconds, 100 to "
+                  "86400000 (default 600000)."},
+      {"sequence", "Timeline name or ID for inspect, apply, call, frame, "
+                   "export or serve."}};
+  for (const auto &[name, description] : described)
+    parser.addOption(QCommandLineOption(name, description, name));
+  parser.addOption(
+      QCommandLineOption("in-place", "Save edits back to the input project."));
+  parser.addOption(QCommandLineOption(
+      "overwrite", "Allow replacement of explicitly requested output files."));
+  parser.addOption(
+      QCommandLineOption("progress", "Write JSON progress events to stderr."));
+}
 struct CliError : std::exception {
   CliError(QString code, QString message) : code(std::move(code)), message(std::move(message)) {}
   QString code, message;
@@ -47,11 +119,11 @@ struct CliError : std::exception {
 [[noreturn]] void fail(const QString &code, const QString &message) {
   throw CliError{code, message};
 }
-void output(const QVariantMap &value, FILE *stream = stdout) {
+bool output(const QVariantMap &value, FILE *stream = stdout) {
   const auto bytes =
       QJsonDocument::fromVariant(value).toJson(QJsonDocument::Compact) + '\n';
-  fwrite(bytes.constData(), 1, size_t(bytes.size()), stream);
-  fflush(stream);
+  const size_t written = fwrite(bytes.constData(), 1, size_t(bytes.size()), stream);
+  return written == size_t(bytes.size()) && fflush(stream) == 0;
 }
 QString absolute(const QString &path) {
   if (path.isEmpty())
@@ -200,6 +272,9 @@ const QVariantMap &parameterRanges() {
       {"editor.adjustVolume:deltaDb",
        range(-72, 72, 0, "dB added to the clip's volume, which stays within "
                          "-60 to 12")},
+      {"editor.adjustConnectedVolume:deltaDb",
+       range(-72, 72, 0, "dB added to the clip's volume, which stays within "
+                         "-60 to 12")},
       {"editor.setClipPan:pan", range(-1, 1, 0, "-1 left, 1 right")},
       {"editor.setConnectedPan:pan", range(-1, 1, 0, "-1 left, 1 right")},
       {"editor.setClipSpeed:speed",
@@ -342,6 +417,8 @@ bool permitted(const QString &target, const QString &name) {
                                          "announce",
                                          "saveStill",
                                          "copySystemInformation",
+                                         "copyText",
+                                         "explain",
                                          "quitWhenRendersFinish",
                                          "exportWithPreset",
                                          "exportTo",
@@ -452,10 +529,31 @@ public:
             [this](const QString &s) { error(s); });
     connect(w, &PlayerWorker::compoundEditFinished, this,
             [this](bool, int, const QString &s) { error(s); });
-    connect(w, &PlayerWorker::markerEditFinished, this,
+    connect(b, &Backend::markerEditFinished, this,
             [this](int, bool, const QString &s) { error(s); });
-    connect(w, &PlayerWorker::retimeFinished, this,
+    connect(b, &Backend::retimeFinished, this,
             [this](int, bool, const QString &s) { error(s); });
+    connect(b, &Backend::clipAttributesFinished, this,
+            [this](int, const QString &s) { error(s); });
+    connect(b, &Backend::matchFinished, this,
+            [this](bool ok, const QString &s) {
+              if (!ok)
+                error(s.isEmpty() ? QStringLiteral("Match failed.") : s);
+            });
+    connect(b, &Backend::reframeToFitFinished, this,
+            [this](int, int, bool ok, const QString &s) {
+              if (!ok)
+                error(s.isEmpty() ? QStringLiteral("Reframe to Fit failed.") : s);
+            });
+    connect(b, &Backend::editsDetected, this,
+            [this](int count) {
+              if (count < 0)
+                error(m_backend->status().isEmpty()
+                          ? QStringLiteral("Detect edits failed.")
+                          : m_backend->status());
+            });
+    connect(w, &PlayerWorker::effectPreviewReady, this,
+            [this](int, const QImage &, const QString &s) { error(s); });
     connect(b, &Backend::audioEditFinished, this,
             [this](int, bool, const QString &s) { error(s); });
     connect(b, &Backend::audioGestureFinished, this,
@@ -900,6 +998,7 @@ private:
         QVariantMap{{"program", !m_backend->programFrame().isNull()},
                     {"source", !m_backend->sourceFrame().isNull()},
                     {"matte", !m_backend->colorMatteFrame().isNull()},
+                    {"effectPreview", !m_backend->effectPreviewFrame().isNull()},
                     {"before", !m_backend->beforeFrame().isNull()},
                     {"trim.incoming", !m_backend->twoUpIncoming().isNull()},
                     {"trim.outgoing", !m_backend->twoUpOutgoing().isNull()}};
@@ -922,12 +1021,20 @@ private:
                                       "editor.dropClipAt",
                                       "editor.insertClipAt",
                                       "editor.overwriteClipAt",
+                                      "editor.overwriteClipBacktimed",
+                                      "editor.fitToFill",
                                       "editor.connectClipAt",
                                       "editor.connectAudioClipAt",
                                       "editor.addTitle",
                                       "editor.addTitleAt",
                                       "editor.addGenerator",
                                       "editor.addGeneratorAt",
+                                      "editor.addCaption",
+                                      "editor.generateCaptions",
+                                      "editor.regenerateCaptions",
+                                      "editor.dropSoundAt",
+                                      "editor.nestSequence",
+                                      "editor.dropSequenceAt",
                                       "editor.insertGapAtPlayhead",
                                       "editor.pasteClips",
                                       "editor.pasteClip",
@@ -952,12 +1059,13 @@ private:
     bounded("connectedIndex", m_backend->connected().size());
     if (QStringList{"editor.switchSequence", "editor.renameSequence",
                     "editor.duplicateSequence", "editor.closeSequence",
-                    "editor.nestSequence", "editor.sequenceEntries",
+                    "editor.nestSequence", "editor.dropSequenceAt",
+                    "editor.moveSequenceToBin", "editor.sequenceEntries",
                     "editor.collapseMulticam", "editor.multicamPiecesIn"}
             .contains(op))
       bounded("index", m_backend->sequences().size());
     if (args.contains("track") && args.contains("index") &&
-        op != "editor.markerEditTarget") {
+        op != "editor.markerEditTarget" && op != "editor.dropSequenceAt") {
       const int track =
           converted(args["track"], QMetaType::fromType<int>(), "track").toInt();
       const int index =
@@ -965,8 +1073,14 @@ private:
       if (m_backend->entryOn(track, index).isEmpty())
         fail("invalid_address",
              "No clip at this track/index. Refresh inspect.");
-      if (!QStringList{"editor.retimeTarget", "editor.markerEditTarget", "editor.audioEditTarget"}
-               .contains(op) &&
+      static const QSet<QString> readOnlyAtClip = {
+          "editor.retimeTarget",        "editor.markerEditTarget",
+          "editor.audioEditTarget",     "editor.clipBeats",
+          "editor.transitionSideLimit", "editor.copyKeyframes",
+          "editor.copyTrackAsMotion",   "editor.setMatchReference",
+          "editor.requestColorMatte",   "editor.requestEffectPreview",
+          "editor.requestLutPreview"};
+      if (!readOnlyAtClip.contains(op) &&
           m_backend->tracks().value(track).toMap().value("locked").toBool())
         fail("track_locked", "Unlock the track before editing it.");
     }
@@ -989,17 +1103,75 @@ private:
            "This GUI-only/internal operation is unavailable. See ops for CLI "
            "alternatives.");
     QVariantMap call = args;
+    const auto takeOverwrite = [&call] {
+      return call.contains("overwrite") &&
+             converted(call.take("overwrite"), QMetaType::fromType<bool>(),
+                       "overwrite")
+                 .toBool();
+    };
     if (op == "editor.exportTimeline") {
       // Like every other output: an existing file, under the name the
       // format's suffix gives it, is replaced only on request.
-      const bool overwrite = call.contains("overwrite") &&
-          converted(call.take("overwrite"), QMetaType::fromType<bool>(), "overwrite").toBool();
+      const bool overwrite = takeOverwrite();
       QString path = call.contains("url")
           ? converted(call.value("url"), QMetaType::fromType<QUrl>(), "url").toUrl().toLocalFile() : QString();
       const QString format = call.value("format").toString();
       const QString suffix = format == "xmeml" ? QStringLiteral("xml") : format;
       if (!path.isEmpty() && !suffix.isEmpty() && !path.endsWith('.' + suffix, Qt::CaseInsensitive))
         path += '.' + suffix;
+      if (!overwrite && !path.isEmpty() && QFileInfo::exists(path))
+        refuseExisting(path);
+    } else if (op == "editor.exportCaptions" || op == "editor.exportCaptionFiles") {
+      const bool overwrite = takeOverwrite();
+      const QString path = call.contains("url")
+          ? converted(call.value("url"), QMetaType::fromType<QUrl>(), "url").toUrl().toLocalFile() : QString();
+      QString format = op == "editor.exportCaptions"
+          ? CaptionFormats::formatOfPath(path)
+          : call.value("format").toString().trimmed().toLower();
+      if (op == "editor.exportCaptions" && format.isEmpty())
+        format = QStringLiteral("srt");
+      else if (format == QLatin1String("webvtt"))
+        format = QStringLiteral("vtt");
+      if (!overwrite && !path.isEmpty() && CaptionFormats::formats().contains(format)) {
+        const int track = op == "editor.exportCaptionFiles" && call.contains("track")
+            ? converted(call.value("track"), QMetaType::fromType<int>(), "track").toInt() : -1;
+        QVariantList tracks = m_backend->captionTrackCues();
+        if (track >= 0) {
+          QVariantList chosen;
+          for (const QVariant &v : tracks)
+            if (v.toMap().value(QStringLiteral("track")).toInt() == track)
+              chosen.append(v);
+          tracks = std::move(chosen);
+        }
+        if (!tracks.isEmpty()) {
+          const QString suffix = CaptionFormats::extension(format);
+          const QString given = CaptionFormats::formatOfPath(path);
+          const QString stem = given.isEmpty() ? path : path.left(path.size() - QFileInfo(path).suffix().size() - 1);
+          QStringList resolved;
+          if (track >= 0) {
+            resolved.append(stem + suffix);
+          } else {
+            QStringList languages;
+            for (const QVariant &v : std::as_const(tracks))
+              languages.append(v.toMap().value(QStringLiteral("code")).toString());
+            resolved = CaptionFormats::trackPaths(stem, languages, format);
+          }
+          for (const QString &outPath : std::as_const(resolved))
+            if (QFileInfo::exists(outPath))
+              refuseExisting(outPath);
+        }
+      }
+    } else if (op == "editor.exportMediaCsv" || op == "mediaTasks.saveReport") {
+      const bool overwrite = takeOverwrite();
+      const QString path = call.value("path").toString();
+      if (!overwrite && !path.isEmpty() && QFileInfo::exists(path))
+        refuseExisting(path);
+    } else if (op == "presets.exportPreset") {
+      const bool overwrite = takeOverwrite();
+      QString path = call.contains("url")
+          ? converted(call.value("url"), QMetaType::fromType<QUrl>(), "url").toUrl().toLocalFile() : QString();
+      if (!path.isEmpty() && !path.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive))
+        path += QStringLiteral(".json");
       if (!overwrite && !path.isEmpty() && QFileInfo::exists(path))
         refuseExisting(path);
     }
@@ -1488,6 +1660,7 @@ private:
           source == "program"         ? m_backend->programFrame()
           : source == "source"        ? m_backend->sourceFrame()
           : source == "matte"         ? m_backend->colorMatteFrame()
+          : source == "effectPreview" ? m_backend->effectPreviewFrame()
           : source == "before"        ? m_backend->beforeFrame()
           : source == "trim.incoming" ? m_backend->twoUpIncoming()
           : source == "trim.outgoing" ? m_backend->twoUpOutgoing()
@@ -1652,7 +1825,8 @@ private:
         "editor.exportMediaCsv",   "editor.importMediaCsv",
         "editor.startMediaTask",   "editor.grabGradeStill",
         "editor.saveNodePreset",   "editor.stopRecording",
-        "media.create",            "media.watch",
+        "media.create",            "media.addCategory",
+        "media.watch",
         "media.registerProvider",  "mediaTasks.submit",
         "mediaTasks.retry",        "presets.savePreset",
         "presets.duplicatePreset", "recorder.start",
@@ -1669,6 +1843,7 @@ private:
         "editor.pasteColor", "editor.autoBalance", "editor.setNodeLut"};
     // True/false answers to a question, not success flags.
     static const QSet<QString> questions = {"editor.clipIsUsed",
+                                            "editor.isPhotoshopMedia",
                                             "editor.timelineFormatAvailable",
                                             "presets.nameTaken", "media.matches"};
     if (problems.contains(op) && !result.toString().isEmpty())
@@ -1845,6 +2020,68 @@ int agentCliMain(int argc, char **argv) {
   }
   if (word == "skill")
     return agentSkillMain(argc, argv);
+  // Trivial read-only commands do not need user-resource symlinks, a GUI
+  // application, GPU probing or video decoder initialization.
+  bool trivialFlag = false;
+  for (int i = 1; i < argc; ++i) {
+    const auto arg = QString::fromLocal8Bit(argv[i]);
+    if (arg == "--")
+      break;
+    if (arg.startsWith("--")) {
+      const auto name = arg.mid(2).section('=', 0, 0);
+      if (valueOptions.contains(name)) {
+        if (!arg.contains('='))
+          ++i;
+        continue;
+      }
+    }
+    if (arg == "-h" || arg == "-?" || arg == "--help" || arg == "--help-all" ||
+        arg == "-v" || arg == "--version") {
+      trivialFlag = true;
+      break;
+    }
+  }
+  if (word == "help" || word == "guide" || trivialFlag) {
+    QCoreApplication app(argc, argv);
+    app.setOrganizationName("omaedit");
+    app.setApplicationName("omaedit");
+    app.setApplicationVersion(QStringLiteral(OMAEDIT_VERSION));
+    QCommandLineParser parser;
+    configureParser(parser);
+    if (!parser.parse(app.arguments())) {
+      output({{"ok", false},
+              {"error",
+               QVariantMap{{"code", "usage"}, {"message", parser.errorText()}}}});
+      return 2;
+    }
+    const auto pos = parser.positionalArguments();
+    const QString command = pos.value(0);
+    if (command == "help" || parser.isSet("help") || parser.isSet("help-all")) {
+      fputs(parser.helpText().toUtf8().constData(), stdout);
+      fflush(stdout);
+      return 0;
+    }
+    if (command == "guide") {
+      QFile guide(":/agent/guide.md");
+      if (!guide.open(QIODevice::ReadOnly)) {
+        output({{"ok", false},
+                {"error", QVariantMap{{"code", "read_failed"},
+                                      {"message",
+                                       "The built-in guide is unavailable."}}}});
+        return 1;
+      }
+      output({{"ok", true},
+              {"apiVersion", 1},
+              {"result", QString::fromUtf8(guide.readAll())}});
+      return 0;
+    }
+    if (parser.isSet("version")) {
+      output({{"ok", true},
+              {"version", app.applicationVersion()},
+              {"apiVersion", 1}});
+      return 0;
+    }
+  }
   // Do this before constructing QGuiApplication or any QSettings. GUI queues,
   // preferences and recovery files are never inherited by an agent session.
   QString state = qEnvironmentVariable("OMAEDIT_CLI_STATE_DIR");
@@ -1901,60 +2138,7 @@ int agentCliMain(int argc, char **argv) {
     }
   }
   QCommandLineParser parser;
-  parser.setApplicationDescription(
-      "OmaEdit agent CLI — JSON results on stdout; diagnostics and progress on "
-      "stderr.\n\n"
-      "Commands:\n"
-      "  new PROJECT            create a project (--timeline, --settings)\n"
-      "  inspect PROJECT        report the project's state\n"
-      "  apply PROJECT          run an --ops batch; save with --output or "
-      "--in-place\n"
-      "  call PROJECT OP        run one operation with --args\n"
-      "  export PROJECT         render to --output (--spec, --preset)\n"
-      "  frame PROJECT          save --frame N of the timeline to --output\n"
-      "  ops [FILTER]           operation catalogue\n"
-      "  defaults               project/timeline/grade/render/audio templates\n"
-      "  serve [PROJECT]        JSON-lines session on stdin/stdout\n"
-      "  guide                  the complete manual as JSON text\n"
-      "  skill [--link [--force]]  report or register the agent skill; "
-      "--force backs up conflicting entries first\n\n"
-      "Run `omaedit guide` for the full manual and `omaedit ops` for every "
-      "operation.");
-  parser.addHelpOption();
-  parser.addVersionOption();
-  parser.addPositionalArgument("command", "CLI command (see above)");
-  parser.addPositionalArgument("arguments",
-                               "Project path, operation or catalogue filter",
-                               "[arguments...]");
-  const QList<QPair<QString, QString>> described = {
-      {"output", "Destination: saved project (apply/call), video (export) or "
-                 "PNG/EXR image (frame)."},
-      {"ops", "JSON array of requests for apply: a file path, or - for "
-              "stdin."},
-      {"args", "Operation arguments for call: inline JSON object or "
-               "@file.json."},
-      {"spec", "Render settings for export: JSON object or @file.json (see "
-               "defaults)."},
-      {"settings", "Project and first-timeline settings for new: JSON object "
-                   "or @file.json."},
-      {"preset", "Render preset ID for export."},
-      {"timeline", "Name of the first timeline new creates; omit it for a "
-                   "media-only project."},
-      {"frame", "Timeline frame number for frame."},
-      {"state-dir", "CLI settings, queue, cache and recovery folder "
-                    "(default ~/.local/share/omaedit/cli)."},
-      {"timeout", "Per-operation wait limit in milliseconds, 100 to "
-                  "86400000 (default 600000)."},
-      {"sequence", "Timeline name or ID for inspect, apply, call, frame, "
-                   "export or serve."}};
-  for (const auto &[name, description] : described)
-    parser.addOption(QCommandLineOption(name, description, name));
-  parser.addOption(
-      QCommandLineOption("in-place", "Save edits back to the input project."));
-  parser.addOption(QCommandLineOption(
-      "overwrite", "Allow replacement of explicitly requested output files."));
-  parser.addOption(
-      QCommandLineOption("progress", "Write JSON progress events to stderr."));
+  configureParser(parser);
   if (!parser.parse(app.arguments())) {
     output({{"ok", false},
             {"error",
@@ -2013,11 +2197,59 @@ int agentCliMain(int argc, char **argv) {
       return r;
     };
     if (command == "serve") {
+      std::signal(SIGPIPE, SIG_IGN);
+      int signalPipe[2] = {-1, -1};
+      struct sigaction oldInt {};
+      struct sigaction oldTerm {};
+      bool installedSignals = false;
+      std::unique_ptr<QSocketNotifier> signalNotifier;
+      const auto restoreSignals = qScopeGuard([&] {
+        signalNotifier.reset();
+        if (installedSignals) {
+          ::sigaction(SIGINT, &oldInt, nullptr);
+          ::sigaction(SIGTERM, &oldTerm, nullptr);
+        }
+        g_signalPipeWrite = -1;
+        for (int &fd : signalPipe) {
+          if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+          }
+        }
+      });
+      if (::pipe(signalPipe) == 0) {
+        for (const int fd : signalPipe) {
+          ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+          ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        }
+        g_signalPipeWrite = signalPipe[1];
+        struct sigaction sa {};
+        sa.sa_handler = omaeditServeSignalHandler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        ::sigaction(SIGINT, &sa, &oldInt);
+        ::sigaction(SIGTERM, &sa, &oldTerm);
+        installedSignals = true;
+        signalNotifier = std::make_unique<QSocketNotifier>(
+            signalPipe[0], QSocketNotifier::Read);
+      }
       if (pos.size() > 1)
         run("project.open", {{"path", pos[1]}});
       if (parser.isSet("sequence"))
         run("timeline.select", {{"sequence", parser.value("sequence")}});
       QSocketNotifier input(STDIN_FILENO, QSocketNotifier::Read);
+      if (signalNotifier) {
+        QObject::connect(signalNotifier.get(), &QSocketNotifier::activated,
+                         &app, [&] {
+          signalNotifier->setEnabled(false);
+          input.setEnabled(false);
+          char sig = 0;
+          int code = 0;
+          while (::read(signalPipe[0], &sig, 1) > 0)
+            code = int(static_cast<unsigned char>(sig));
+          app.exit(code > 0 ? 128 + code : 0);
+        });
+      }
       QByteArray pending;
       QObject::connect(&input, &QSocketNotifier::activated, &app, [&] {
         input.setEnabled(false);
@@ -2033,7 +2265,7 @@ int agentCliMain(int argc, char **argv) {
         if (count > 0)
           pending.append(buffer, int(count));
         if (pending.size() > 16 * 1024 * 1024) {
-          output(
+          (void)output(
               {{"ok", false},
                {"error",
                 QVariantMap{{"code", "request_too_large"},
@@ -2049,29 +2281,34 @@ int agentCliMain(int argc, char **argv) {
           pending.remove(0, at + 1);
           if (line.trimmed().isEmpty())
             continue;
+          bool wrote = false;
           try {
             const auto v = json(line);
             if (v.metaType().id() != QMetaType::QVariantMap)
               fail("invalid_request", "Each line must contain an object.");
-            output(session.request(v.toMap()));
+            wrote = output(session.request(v.toMap()));
           } catch (const CliError &e) {
-            output({{"ok", false},
-                    {"error",
-                     QVariantMap{{"code", e.code}, {"message", e.message}}}});
+            wrote = output({{"ok", false},
+                            {"error",
+                             QVariantMap{{"code", e.code}, {"message", e.message}}}});
+          }
+          if (!wrote) {
+            app.exit(1);
+            return;
           }
         }
         if (count <= 0) {
           if (session.dirty()) {
-            output({{"ok", false},
-                    {"event", "session.closed"},
-                    {"error",
-                     QVariantMap{{"code", "unsaved_changes"},
-                                 {"message",
-                                  "The session ended with unsaved edits. Send "
-                                  "project.save before closing stdin."}}}});
+            (void)output({{"ok", false},
+                          {"event", "session.closed"},
+                          {"error",
+                           QVariantMap{{"code", "unsaved_changes"},
+                                       {"message",
+                                        "The session ended with unsaved edits. Send "
+                                        "project.save before closing stdin."}}}});
             app.exit(1);
           } else if (session.unfinished()) {
-            output(
+            (void)output(
                 {{"ok", false},
                  {"event", "session.closed"},
                  {"error",
@@ -2178,13 +2415,22 @@ int agentCliMain(int argc, char **argv) {
           } else {
             if (pos.size() != 3)
               fail("usage", "call requires PROJECT OPERATION --args JSON.");
-            result =
-                run(pos[2],
-                    parser.isSet("args")
-                        ? converted(readJson(parser.value("args")),
-                                    QMetaType::fromType<QVariantMap>(), "args")
-                              .toMap()
-                        : QVariantMap{});
+            auto callArgs = parser.isSet("args")
+                ? converted(readJson(parser.value("args")),
+                            QMetaType::fromType<QVariantMap>(), "args")
+                      .toMap()
+                : QVariantMap{};
+            static const QSet<QString> overwriteOps = {
+                "editor.exportTimeline",     "editor.exportCaptions",
+                "editor.exportCaptionFiles", "editor.exportMediaCsv",
+                "mediaTasks.saveReport",     "presets.exportPreset",
+                "image.save",                "stills.export",
+                "frame",                     "render",
+                "render.enqueue",            "project.save"};
+            if (parser.isSet("overwrite") && !callArgs.contains("overwrite") &&
+                overwriteOps.contains(pos[2]))
+              callArgs["overwrite"] = true;
+            result = run(pos[2], callArgs);
           }
           if (parser.isSet("output") || parser.isSet("in-place"))
             result["saved"] =

@@ -7,31 +7,56 @@
 #include <QObject>
 #include <QThread>
 #include <QTimer>
+#include <algorithm>
+#include <cstring>
 #include <limits>
+#include <vector>
 
 namespace {
+constexpr size_t kMinRingCapacity = 512 * 1024;
+
 class DeviceOutput final : public PlaybackAudioOutput {
 public:
     bool open(const QString &id, int frequency, int channels, int bytes, double volume) override {
         close();
-        auto device=QMediaDevices::defaultAudioOutput();
+        auto device = QMediaDevices::defaultAudioOutput();
         for (const auto &candidate : QMediaDevices::audioOutputs())
-            if (!id.isEmpty() && QString::fromUtf8(candidate.id())==id) { device=candidate; break; }
-        QAudioFormat format;
-        format.setSampleRate(frequency); format.setChannelCount(channels); format.setSampleFormat(QAudioFormat::Int16);
-        m_sink=std::make_unique<QAudioSink>(device,format);
-        m_sink->setVolume(volume); m_sink->setBufferSize(bytes);
-        m_device=m_sink->start();
-        return m_device!=nullptr;
+            if (!id.isEmpty() && QString::fromUtf8(candidate.id()) == id) { device = candidate; break; }
+        auto openFormat = [&](QAudioFormat::SampleFormat sampleFormat, int bufferBytes) {
+            QAudioFormat format;
+            format.setSampleRate(frequency);
+            format.setChannelCount(channels);
+            format.setSampleFormat(sampleFormat);
+            if (sampleFormat == QAudioFormat::Float && !device.isFormatSupported(format))
+                return false;
+            auto sink = std::make_unique<QAudioSink>(device, format);
+            sink->setVolume(volume);
+            sink->setBufferSize(bufferBytes);
+            QIODevice *dev = sink->start();
+            if (!dev)
+                return false;
+            m_sink = std::move(sink);
+            m_device = dev;
+            m_float = sampleFormat == QAudioFormat::Float;
+            m_wireFrameBytes = qMax(1, channels) * int(sizeof(qint16));
+            return true;
+        };
+        const int floatBytes = int(qMin<qint64>(qint64(qMax(0, bytes)) * 2, std::numeric_limits<int>::max()));
+        if (openFormat(QAudioFormat::Float, floatBytes))
+            return true;
+        return openFormat(QAudioFormat::Int16, bytes);
     }
     bool isOpen() const override { return m_sink && m_device; }
     void close() override {
         if (m_sink) m_sink->stop();
-        m_device=nullptr; m_sink.reset();
+        m_device = nullptr;
+        m_sink.reset();
+        m_float = false;
     }
     void reset() override {
         if (!isOpen()) return;
-        m_sink->reset(); m_device=m_sink->start();
+        m_sink->reset();
+        m_device = m_sink->start();
     }
     qint64 suspend() override {
         if (!isOpen()) return 0;
@@ -39,22 +64,48 @@ public:
         // bytesFree() is not valid in SuspendedState. The processed-data
         // clock excludes underrun silence; round its microseconds back to
         // complete sample frames on the output device's clock.
-        const auto format=m_sink->format();
-        const qint64 frames=qint64((__int128(m_sink->processedUSecs())*format.sampleRate()+500000)/1000000);
-        return frames*format.bytesPerFrame();
+        const auto format = m_sink->format();
+        const qint64 frames = qint64((__int128(m_sink->processedUSecs()) * format.sampleRate() + 500000) / 1000000);
+        return frames * m_wireFrameBytes;
     }
-    qint64 writableBytes() const override { return isOpen()?m_sink->bytesFree():0; }
-    qint64 bufferedBytes() const override { return isOpen()?qMax<qint64>(0,m_sink->bufferSize()-m_sink->bytesFree()):0; }
-    qint64 write(const char *data, qint64 size) override { return isOpen()?m_device->write(data,size):-1; }
-    void setVolume(double volume) override { if(m_sink)m_sink->setVolume(volume); }
+    qint64 writableBytes() const override {
+        if (!isOpen()) return 0;
+        const qint64 freeBytes = m_sink->bytesFree();
+        if (!m_float) return freeBytes;
+        return (freeBytes / 2) / m_wireFrameBytes * m_wireFrameBytes;
+    }
+    qint64 bufferedBytes() const override {
+        if (!isOpen()) return 0;
+        const qint64 held = qMax<qint64>(0, m_sink->bufferSize() - m_sink->bytesFree());
+        return m_float ? (held + 1) / 2 : held;
+    }
+    qint64 write(const char *data, qint64 size) override {
+        if (!isOpen()) return -1;
+        if (!m_float) return m_device->write(data, size);
+        const qint64 frames = size / m_wireFrameBytes;
+        const qint64 samples = frames * (m_wireFrameBytes / int(sizeof(qint16)));
+        if (samples <= 0) return 0;
+        if (m_floatBuf.size() < size_t(samples))
+            m_floatBuf.resize(size_t(samples));
+        const auto *src = reinterpret_cast<const qint16 *>(data);
+        for (qint64 i = 0; i < samples; ++i)
+            m_floatBuf[size_t(i)] = float(src[i]) * (1.0f / 32768.0f);
+        const qint64 written = m_device->write(reinterpret_cast<const char *>(m_floatBuf.data()),
+                                               samples * qint64(sizeof(float)));
+        return written < 0 ? written : written / 2;
+    }
+    void setVolume(double volume) override { if (m_sink) m_sink->setVolume(volume); }
     // The sink is made in open(), so it belongs to whichever thread opens it.
     bool feederSafe() const override { return true; }
     // The sink says so itself (idle: nothing left to play); its buffer figure
     // alone may read empty while the sound server still holds a period.
-    bool starved() const override { return isOpen() && m_sink->state()==QAudio::IdleState && bufferedBytes()==0; }
+    bool starved() const override { return isOpen() && m_sink->state() == QAudio::IdleState && bufferedBytes() == 0; }
 private:
     std::unique_ptr<QAudioSink> m_sink;
-    QIODevice *m_device=nullptr;
+    QIODevice *m_device = nullptr;
+    bool m_float = false;
+    int m_wireFrameBytes = 4;
+    std::vector<float> m_floatBuf;
 };
 }
 std::unique_ptr<PlaybackAudioOutput> PlaybackAudioOutput::create() { return std::make_unique<DeviceOutput>(); }
@@ -131,7 +182,9 @@ bool FedAudioOutput::open(const QString &device, int frequency, int channels, in
         m_unit = qMax(1, channels) * 2;
         m_held = m_suspended = false;
         QMutexLocker lock(&m_ring);
-        m_bytes.clear(); m_written = m_deviceHeld = m_lead = 0; m_dryNow = false;
+        const size_t wantCap = std::max<size_t>(kMinRingCapacity, size_t(qMax(0, bufferBytes)) * 4);
+        if (m_ringBuf.size() < wantCap) m_ringBuf.resize(wantCap);
+        m_head = 0; m_size = 0; m_written = m_deviceHeld = m_lead = 0; m_dryNow = false;
     });
     m_open = opened;
     return opened;
@@ -143,14 +196,14 @@ void FedAudioOutput::close() {
     onFeeder([this] {
         m_device->close();
         QMutexLocker lock(&m_ring);
-        m_bytes.clear(); m_written = m_deviceHeld = 0; m_dryNow = false;
+        m_head = 0; m_size = 0; m_written = m_deviceHeld = 0; m_dryNow = false;
     });
 }
 
 void FedAudioOutput::reset() {
     if (!m_thread) return;
     onFeeder([this] {
-        { QMutexLocker lock(&m_ring); m_bytes.clear(); m_written = m_deviceHeld = m_lead = 0; m_dryNow = false; }
+        { QMutexLocker lock(&m_ring); m_head = 0; m_size = 0; m_written = m_deviceHeld = m_lead = 0; m_dryNow = false; }
         m_held = m_suspended = false;
         if (m_device->isOpen()) m_device->reset();
     });
@@ -167,12 +220,34 @@ qint64 FedAudioOutput::writableBytes() const { return m_open ? std::numeric_limi
 
 qint64 FedAudioOutput::bufferedBytes() const {
     QMutexLocker lock(&m_ring);
-    return m_bytes.size() + m_deviceHeld;
+    return qint64(m_size) + m_deviceHeld;
 }
 
 qint64 FedAudioOutput::write(const char *data, qint64 size) {
     if (!m_open) return -1;  // closed, or the device refused sound (feed): said as a failed write
-    { QMutexLocker lock(&m_ring); m_bytes.append(data, size); }
+    if (size <= 0) return 0;
+    {
+        QMutexLocker lock(&m_ring);
+        const size_t n = size_t(size);
+        if (m_size + n > m_ringBuf.size()) {
+            size_t cap = std::max<size_t>(m_ringBuf.size(), kMinRingCapacity);
+            while (cap < m_size + n) cap *= 2;
+            std::vector<char> grown(cap);
+            if (m_size > 0) {
+                const size_t first = std::min(m_size, m_ringBuf.size() - m_head);
+                std::memcpy(grown.data(), m_ringBuf.data() + m_head, first);
+                if (m_size > first) std::memcpy(grown.data() + first, m_ringBuf.data(), m_size - first);
+            }
+            m_ringBuf = std::move(grown);
+            m_head = 0;
+        }
+        const size_t cap = m_ringBuf.size();
+        const size_t tail = (m_head + m_size) % cap;
+        const size_t first = std::min(n, cap - tail);
+        std::memcpy(m_ringBuf.data() + tail, data, first);
+        if (n > first) std::memcpy(m_ringBuf.data(), data + first, n - first);
+        m_size += n;
+    }
     // On its way at once, not at the next tick (an audition starts now).
     QMetaObject::invokeMethod(m_feedNow, "start", Qt::QueuedConnection);
     return size;
@@ -205,7 +280,11 @@ qint64 FedAudioOutput::truncate(const QList<qint64> &starts) {
         QMutexLocker lock(&m_ring);
         for (const qint64 start : starts) {
             if (start < m_written) continue;
-            if (start < m_written + m_bytes.size()) { cut = start; m_bytes.truncate(start - m_written); }
+            if (start < m_written + qint64(m_size)) {
+                cut = start;
+                m_size = size_t(start - m_written);
+                if (m_size == 0) m_head = 0;
+            }
             break;
         }
     });
@@ -218,35 +297,43 @@ void FedAudioOutput::feed() {
     while (!m_held) {
         const qint64 held = m_device->bufferedBytes();
         qint64 room = m_device->writableBytes();
-        QByteArray chunk;
         {
             QMutexLocker lock(&m_ring);
             if (m_lead > 0) room = qMin(room, m_lead - held);
-            room = qMin<qint64>(room, m_bytes.size()) / m_unit * m_unit;
-            if (room > 0) chunk = m_bytes.left(room);
+            room = qMin<qint64>(room, qint64(m_size)) / m_unit * m_unit;
+            if (room > 0) {
+                const size_t n = size_t(room);
+                if (m_feedChunk.size() < n) m_feedChunk.resize(n);
+                const size_t first = std::min(n, m_ringBuf.size() - m_head);
+                std::memcpy(m_feedChunk.data(), m_ringBuf.data() + m_head, first);
+                if (n > first) std::memcpy(m_feedChunk.data() + first, m_ringBuf.data(), n - first);
+            }
         }
-        if (chunk.isEmpty()) break;
+        if (room <= 0) break;
         // Only this thread takes from the ring's front, so what was copied is
         // still there when the device has had it.
-        const qint64 written = m_device->write(chunk.constData(), chunk.size());
+        const qint64 written = m_device->write(m_feedChunk.data(), room);
         if (written < 0) {
             m_device->close();
             QMutexLocker lock(&m_ring);
-            m_bytes.clear(); m_deviceHeld = 0;
+            m_head = 0; m_size = 0; m_deviceHeld = 0;
             m_open = false;
             return;
         }
         if (written == 0) break;
         QMutexLocker lock(&m_ring);
-        m_bytes.remove(0, written);
+        const size_t advance = std::min(size_t(written), m_size);
+        m_head = m_ringBuf.empty() ? 0 : (m_head + advance) % m_ringBuf.size();
+        m_size -= advance;
+        if (m_size == 0) m_head = 0;
         m_written += written;
-        if (written < chunk.size()) break;
+        if (written < room) break;
     }
     const qint64 held = m_device->bufferedBytes();
     const bool starved = m_device->starved();
     QMutexLocker lock(&m_ring);
     m_deviceHeld = held;
-    const bool dry = !m_held && m_written > 0 && m_bytes.isEmpty() && starved;
+    const bool dry = !m_held && m_written > 0 && m_size == 0 && starved;
     if (dry && !m_dryNow) ++m_dry;
     m_dryNow = dry;
 }

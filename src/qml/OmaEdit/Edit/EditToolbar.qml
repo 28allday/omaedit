@@ -74,7 +74,7 @@ Rectangle {
             delegate: MenuAction {
                 required property var modelData
                 text: root.toolLabels[modelData.id]
-                shortcut: modelData.key
+                commandId: "tool." + modelData.id
                 objectName: "tool:" + modelData.id
                 checkable: true
                 checked: root.tool === modelData.id
@@ -104,12 +104,12 @@ Rectangle {
             onClicked: toolsMenu.popup(toolPicker, 0, height)
         }
         IconButton {
-            iconName: "magnet"; text: qsTr("Snapping"); shortcut: "N"
+            iconName: "magnet"; text: qsTr("Snapping"); commandId: "view.snapping"
             checkable: true; checked: root.snapping
             onClicked: root.snappingToggled(!root.snapping)
         }
         IconButton {
-            iconName: "link"; text: qsTr("Linked selection — a clip and its detached audio select together (Alt-click picks one)"); shortcut: "Ctrl+Shift+L"
+            iconName: "link"; text: qsTr("Linked selection — a clip and its detached audio select together (Alt-click picks one)"); commandId: "edit.linked-selection"
             objectName: "linkedSelectionButton"
             checkable: true; checked: root.linked
             onClicked: root.linkedToggled(!root.linked)
@@ -156,7 +156,7 @@ Rectangle {
         IconButton {
             id: markersButton
             objectName: "timelineMarkersButton"
-            iconName: "flag"; text: qsTr("Markers"); shortcut: "M"
+            iconName: "flag"; text: qsTr("Markers"); commandId: "marker.toggle"
             enabled: root.actionMenus !== null && root.actionMenus.canMarkers
             onClicked: root.actionMenus.markersMenu.popup(markersButton, 0, height)
         }
@@ -168,7 +168,7 @@ Rectangle {
             onClicked: root.actionMenus.labelMenu.popup(labelsButton, 0, height)
         }
         IconButton {
-            iconName: "type"; text: qsTr("Add title"); shortcut: "Alt+T"
+            iconName: "type"; text: qsTr("Add title"); commandId: "edit.title"
             onClicked: root.titleRequested()
         }
     }
@@ -181,7 +181,7 @@ Rectangle {
         spacing: Theme.s1
 
         IconButton {
-            iconName: "zoom-out"; text: qsTr("Zoom out"); shortcut: "Ctrl+-"
+            iconName: "zoom-out"; text: qsTr("Zoom out"); commandId: "view.zoom-out"
             enabled: root.canZoom && root.zoom > 0
             onClicked: root.zoomEdited(Math.max(0, root.zoom - 0.1))
         }
@@ -194,30 +194,30 @@ Rectangle {
             onEdited: function(level) { root.zoomEdited(level) }
         }
         IconButton {
-            iconName: "zoom-in"; text: qsTr("Zoom in"); shortcut: "Ctrl+="
+            iconName: "zoom-in"; text: qsTr("Zoom in"); commandId: "view.zoom-in"
             enabled: root.canZoom && root.zoom < 1
             onClicked: root.zoomEdited(Math.min(1, root.zoom + 0.1))
         }
         IconButton {
-            iconName: "minimize"; text: qsTr("Fit timeline"); shortcut: "Shift+Z"
+            iconName: "minimize"; text: qsTr("Fit timeline"); commandId: "view.zoom-fit"
             enabled: root.canZoom && root.zoom > 0
             onClicked: root.fitRequested()
         }
         Rectangle { width: Theme.hairline; height: Theme.szIconHit - Theme.s1 * 2; color: Theme.border; anchors.verticalCenter: parent.verticalCenter }
         IconButton {
-            iconName: "list"; text: qsTr("Timeline list"); shortcut: "Ctrl+Shift+2"
+            iconName: "list"; text: qsTr("Timeline list"); commandId: "view.timeline-index"
             checkable: true; checked: root.indexVisible
             onClicked: root.indexToggled(!root.indexVisible)
         }
         IconButton {
-            iconName: "wand-sparkles"; text: qsTr("Effects"); shortcut: "Ctrl+5"
+            iconName: "wand-sparkles"; text: qsTr("Effects"); commandId: "view.effects"
             checkable: true; checked: root.effectsVisible
             onClicked: root.effectsToggled(!root.effectsVisible)
         }
         ToolButton {
             iconName: "share-2"
             text: root.exporting ? qsTr("Exporting %1%").arg(root.exportPercent) : qsTr("Export Movie")
-            shortcut: root.exporting ? "" : "Ctrl+E"
+            commandId: root.exporting ? "" : "deliver.export"
             showLabel: true
             enabled: root.canExport && !root.exporting
             anchors.verticalCenter: parent.verticalCenter

@@ -731,30 +731,30 @@ Rectangle {
                 enabled: root.hasMedia
 
                 IconButton {
-                    iconName: "skip-back"; text: qsTr("Go to start"); shortcut: "Home"
+                    iconName: "skip-back"; text: qsTr("Go to start"); commandId: "transport.start"
                     onClicked: root.startRequested()
                 }
                 IconButton {
-                    iconName: "rewind"; text: qsTr("Shuttle backwards"); shortcut: "J"
+                    iconName: "rewind"; text: qsTr("Shuttle backwards"); commandId: "transport.reverse"
                     onClicked: root.shuttled(-1)
                 }
                 IconButton {
-                    iconName: "square"; text: qsTr("Stop"); shortcut: "K"
+                    iconName: "square"; text: qsTr("Stop"); commandId: "transport.stop"
                     onClicked: root.paused()
                 }
                 IconButton {
                     iconName: root.playing ? "pause" : "play"
                     text: root.playing ? qsTr("Pause") : qsTr("Play")
-                    shortcut: "Space"
+                    commandId: "transport.play"
                     iconColor: Theme.textPrimary
                     onClicked: root.playToggled()
                 }
                 IconButton {
-                    iconName: "fast-forward"; text: qsTr("Shuttle forwards"); shortcut: "L"
+                    iconName: "fast-forward"; text: qsTr("Shuttle forwards"); commandId: "transport.forward"
                     onClicked: root.shuttled(1)
                 }
                 IconButton {
-                    iconName: "skip-forward"; text: qsTr("Go to end"); shortcut: "End"
+                    iconName: "skip-forward"; text: qsTr("Go to end"); commandId: "transport.end"
                     onClicked: root.endRequested()
                 }
             }
@@ -792,7 +792,7 @@ Rectangle {
                 IconButton {
                     objectName: "multicamButton"
                     visible: root.multicamAvailable
-                    iconName: "grid-2x2"; text: qsTr("Multicam viewer"); shortcut: "Ctrl+Shift+M"
+                    iconName: "grid-2x2"; text: qsTr("Multicam viewer"); commandId: "multicam.viewer"
                     checkable: true; checked: root.multicam
                     onClicked: root.multicamToggled(!root.multicam)
                 }

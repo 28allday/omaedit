@@ -1,4 +1,5 @@
 #include "nativevideo.h"
+#include "engine/parallel.h"
 #include "nativepixels_p.h"
 #include "rawpixels.h"
 #include "renderrequest.h"
@@ -113,23 +114,28 @@ QImage pixels(const AVFrame *frame,const QVariantMap &meta,QString *error) {
         result+=sample(frame,desc,c,x.second,y.second)*x.secondWeight*y.secondWeight;
         return (result-128*scale[c])/chromaDivisor[c];
     };
-    for(int y=0;y<image.height();++y) {
-        auto *out=reinterpret_cast<float *>(image.scanLine(y));
-        const auto vertical=yuv?chromaAxis(y,oy,sy,ch):ChromaAxis{};
-        for(int x=0;x<image.width();++x,out+=4) {
-            if(rgb) for(int c=0;c<3;++c) out[c]=normalized(c,x,y);
-            else {
-                const double l=full ? normalized(0,x,y) : (sample(frame,desc,0,x,y)-16*scale[0])/(219*scale[0]);
-                if(desc->nb_components<3) out[0]=out[1]=out[2]=l;
+    uchar *bits=image.bits();
+    const qsizetype stride=image.bytesPerLine();
+    const int width=image.width(),height=image.height();
+    engine::parallelRows(0,height,[&](int first,int last) {
+        for(int y=first;y<last;++y) {
+            auto *out=reinterpret_cast<float *>(bits+qsizetype(y)*stride);
+            const auto vertical=yuv?chromaAxis(y,oy,sy,ch):ChromaAxis{};
+            for(int x=0;x<width;++x,out+=4) {
+                if(rgb) for(int c=0;c<3;++c) out[c]=normalized(c,x,y);
                 else {
-                    const double u=chroma(1,horizontal[x],vertical),v=chroma(2,horizontal[x],vertical);
-                    out[0]=l+2*(1-kr)*v;out[2]=l+2*(1-kb)*u;
-                    out[1]=(l-kr*out[0]-kb*out[2])/(1-kr-kb);
+                    const double l=full ? normalized(0,x,y) : (sample(frame,desc,0,x,y)-16*scale[0])/(219*scale[0]);
+                    if(desc->nb_components<3) out[0]=out[1]=out[2]=l;
+                    else {
+                        const double u=chroma(1,horizontal[x],vertical),v=chroma(2,horizontal[x],vertical);
+                        out[0]=l+2*(1-kr)*v;out[2]=l+2*(1-kb)*u;
+                        out[1]=(l-kr*out[0]-kb*out[2])/(1-kr-kb);
+                    }
                 }
+                out[3]=(desc->flags & AV_PIX_FMT_FLAG_ALPHA)?normalized(desc->nb_components-1,x,y):1;
             }
-            out[3]=(desc->flags & AV_PIX_FMT_FLAG_ALPHA)?normalized(desc->nb_components-1,x,y):1;
         }
-    }
+    });
     return image;
 }
 }
@@ -149,6 +155,12 @@ bool NativeVideo::open(const QString &path,QString *error,const SuiteVideo::Deco
     // carries on if this one is asked for again), as the engine's sources do.
     auto asked=options;
     if(!asked.cancelled)asked.cancelled=[]{return RenderScope::cancelled();};
+    if(asked.backend==QLatin1String("vulkan") && !asked.vulkanDevice) {
+        int index=-1;
+        if(AVBufferRef *shared=SuiteVideo::sharedVulkanDevice(&index);
+           shared && (asked.device.isEmpty() || asked.device==QString::number(index)))
+            asked.vulkanDevice=shared;
+    }
     if(!d->decoder.open(path,asked,error))return false;
     if(!d->decoder.information().value("displayMatrixSupported").toBool()) {
         // (Quarter turns and mirroring come upright from the decoder; this is a slant or a scale.)

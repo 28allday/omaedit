@@ -154,8 +154,16 @@ void PlayerWorker::relinkMedia(const QVariantMap &mapping, const QString &token)
     if (viewing && source != m_previewPath) { openPreview(source); seek(pos); }
 }
 
+void PlayerWorker::clearMediaPreviewCache() {
+    m_mediaPreviewPlayers.clear();
+    m_mediaPreviewPaths.clear();
+    m_mediaPreviewSettings.clear();
+    m_mediaPreviewOrder.clear();
+}
+
 void PlayerWorker::previewMedia(const QString &path, int frame, bool audio, const QString &purpose, const QString &token) {
     if (exportActive() || (purpose == QStringLiteral("skim") && m_speed != 0.0)) { emit mediaPreviewReady(purpose, token, {}, frame); return; }
+    constexpr int kMaxMediaPreviewPlayers = 4;
     const QString resolved = m_timeline.playbackPath(path);
     const QVariantMap settings = m_timeline.mediaSources().value(path).toMap();
     auto player = m_mediaPreviewPlayers.value(purpose);
@@ -164,6 +172,14 @@ void PlayerWorker::previewMedia(const QString &path, int frame, bool audio, cons
         if (!player->open(resolved)) { emit mediaPreviewReady(purpose, token, {}, frame); return; }
         player->setInputTransform(settings); m_mediaPreviewPlayers.insert(purpose, player);
         m_mediaPreviewPaths.insert(purpose, resolved); m_mediaPreviewSettings.insert(purpose, settings);
+    }
+    m_mediaPreviewOrder.removeAll(purpose);
+    m_mediaPreviewOrder.append(purpose);
+    while (m_mediaPreviewOrder.size() > kMaxMediaPreviewPlayers) {
+        const QString oldest = m_mediaPreviewOrder.takeFirst();
+        m_mediaPreviewPlayers.remove(oldest);
+        m_mediaPreviewPaths.remove(oldest);
+        m_mediaPreviewSettings.remove(oldest);
     }
     const int position = qBound(0, frame, qMax(0, player->frameCount()-1));
     player->setWorkingManagement(m_timeline.linearSourceManagement(path));
@@ -175,7 +191,14 @@ void PlayerWorker::previewMedia(const QString &path, int frame, bool audio, cons
     emit mediaPreviewReady(purpose, token, decoded.image.isNull() ? QImage() : decoded.image.scaledToWidth(purpose == QStringLiteral("skim") ? 480 : 960, Qt::SmoothTransformation), position);
 }
 void PlayerWorker::setMediaGang(bool on, const QVariantMap &anchors) {
-    m_mediaGang = on; resetMediaGangAnchors();
+    m_mediaGang = on;
+    if (on && !m_preview.isOpen() && !m_previewPath.isEmpty()) {
+        if (m_preview.open(m_timeline.playbackPath(m_previewPath)))
+            describePreview();
+    } else if (!on && !m_sourceMode && m_preview.isOpen()) {
+        m_preview.close();
+    }
+    resetMediaGangAnchors();
     // A tagged fine reply may have advanced the worker just before the UI
     // unlinked its viewers and discarded the paired source picture. Link from
     // the displayed positions, provided they still belong to these viewers.

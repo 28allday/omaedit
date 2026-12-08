@@ -4,7 +4,7 @@
 void Backend::setupProject() {
     m_projectSettings = Timeline::defaultProjectSettings();
     connect(this, &Backend::setProjectSettingsRequested, m_worker, &PlayerWorker::setProjectSettings);
-    connect(this, &Backend::setAudioOutputRequested, m_worker, [this](const QString &deviceId) { m_worker->setAudioOutput(deviceId); });
+    connect(this, &Backend::setAudioOutputRequested, m_worker, [this](const QString &deviceId) { m_worker->setAudioOutput(deviceId, true); });
     connect(this, &Backend::setAudioBufferFramesRequested, m_worker, &PlayerWorker::setAudioBufferFrames);
     connect(m_worker, &PlayerWorker::projectSettingsChanged, this, &Backend::onProjectSettings);
     QSettings settings;
@@ -18,7 +18,7 @@ void Backend::setupProject() {
     if (!QStringList{"both", "left", "right"}.contains(m_inputChannel)) m_inputChannel = QStringLiteral("both");
     if (m_monitorMapping != QStringLiteral("stereo")) { const QString mode = m_monitorMapping; QMetaObject::invokeMethod(m_worker, [this, mode] { m_worker->setMonitorMapping(mode); }, Qt::QueuedConnection); m_recorder->setMonitorMapping(mode); }
     if (m_inputChannel != QStringLiteral("both")) m_recorder->setInputChannel(m_inputChannel);
-    rescanPlugins();
+    refreshPlugins(!(qApp && qApp->property("omaedit.agent").toBool()));
     m_autosaveMinutes = qBound(0, settings.value(QStringLiteral("general/autosaveMinutes"), 5).toInt(), 60);
     m_defaultColorspace = settings.value(QStringLiteral("color/defaultColorspace"), 709).toInt();
     if (m_defaultColorspace != 601 && m_defaultColorspace != 709 && m_defaultColorspace != 2020)
@@ -77,8 +77,10 @@ QVariantMap Backend::defaultProjectSettings() const {
 }
 
 void Backend::setAudioOutput(const QString &deviceId) {
-    if (deviceId == m_audioOutput)
+    if (deviceId == m_audioOutput) {
+        emit setAudioOutputRequested(deviceId);
         return;
+    }
     m_audioOutput = deviceId;
     QSettings().setValue(QStringLiteral("playback/audioOutput"), deviceId);
     m_recorder->setMonitorOptions(m_monitorSettings.value("muted").toBool(), m_monitorSettings.value("dim").toBool(), m_monitorSettings.value("mono").toBool(), deviceId);
@@ -107,6 +109,9 @@ void Backend::setInputChannel(const QString &mode) {
 // command (transcripts), the pyaaf2 module (AAF timelines) and
 // OpenTimelineIO. Every effect, decoder and encoder is built in.
 void Backend::rescanPlugins() {
+    refreshPlugins(true);
+}
+void Backend::refreshPlugins(bool probeAaf) {
     QVariantList list;
     const QString whisper = QStandardPaths::findExecutable(m_transcriber->command().section(QLatin1Char(' '), 0, 0));
     list.append(QVariantMap{{"id", "whisper"}, {"name", tr("whisper.cpp transcription")}, {"kind", tr("Command")}, {"core", true}, {"present", !whisper.isEmpty()},
@@ -116,7 +121,7 @@ void Backend::rescanPlugins() {
     // made again when it answers. Until then the row has nothing to say.
     QString aafWhy; bool aaf = false;
     if (m_aafProbed || Interchange::availabilityKnown(QStringLiteral("aaf"))) aaf = Interchange::available(QStringLiteral("aaf"), &aafWhy);
-    else if (!m_aafProbing) {
+    else if (probeAaf && !m_aafProbing) {
         m_aafProbing = true;
         QPointer<Backend> self(this);
         QThreadPool::globalInstance()->start([self] {

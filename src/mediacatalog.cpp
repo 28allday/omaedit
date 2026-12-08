@@ -211,7 +211,7 @@ bool MediaCatalog::matches(const QVariantMap &e, const QVariantMap &r) const {
     }
     const QString kind = r.value(QStringLiteral("kind")).toString();
     const bool video = e.value(QStringLiteral("hasVideo"), true).toBool(), audio = e.value(QStringLiteral("hasAudio"), true).toBool();
-    const bool still = video && e.value(QStringLiteral("duration")).toInt() <= 1;
+    const bool still = e.value(QStringLiteral("still")).toBool() || (video && e.value(QStringLiteral("duration")).toInt() == 1);
     if (kind == QStringLiteral("video") && (!video || still)) return false;
     if (kind == QStringLiteral("audio") && (video || !audio)) return false;
     if (kind == QStringLiteral("image") && !still) return false;

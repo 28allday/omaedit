@@ -2,6 +2,11 @@
 #include "captionformats.h"
 #include "sink.h"
 
+extern "C" {
+#include <libavutil/mathematics.h>
+#include <libavutil/parseutils.h>
+}
+
 // ── Export (the Deliver page's render job) ───────────────────────────────
 // Stages: pre (frame-blended retimes bake through ffmpeg) → render (the
 // encoder sink on a SCRATCH restore of the timeline: the delivery file) →
@@ -12,6 +17,75 @@
 // from the next frame on resume, then stream-copied together.
 
 namespace {
+// Timeline and delivery frame rates for pause/resume checkpoint maths.
+// Mirrors Timeline::writeEncoded's deliveryFrame() relative to rangeIn.
+struct ExportRates {
+    int timelineNum = 25, timelineDen = 1;
+    int deliveryNum = 25, deliveryDen = 1;
+
+    bool converted() const {
+        return qint64(deliveryNum) * timelineDen != qint64(deliveryDen) * timelineNum;
+    }
+    double timelineFps() const { return timelineDen > 0 ? double(timelineNum) / timelineDen : 25.0; }
+    double segmentSeconds(int packets) const {
+        return deliveryNum > 0 ? double(packets) * deliveryDen / deliveryNum : packets / 25.0;
+    }
+    qint64 deliveryFrame(qint64 offset) const {
+        if (!converted()) return offset;
+        return av_rescale_rnd(offset, qint64(deliveryNum) * timelineDen,
+                              qint64(deliveryDen) * timelineNum, AV_ROUND_NEAR_INF);
+    }
+    // Timeline frame offset in [fromOffset, maxOffset] whose cumulative output
+    // packet count matches `targetPackets` (preferring `hintOffset` when exact).
+    int timelineOffsetForPackets(int fromOffset, int maxOffset, int hintOffset, qint64 targetPackets) const {
+        if (!converted())
+            return qBound(fromOffset, int(targetPackets), maxOffset);
+        if (hintOffset >= fromOffset && hintOffset <= maxOffset && deliveryFrame(hintOffset) == targetPackets)
+            return hintOffset;
+        int lo = fromOffset, hi = maxOffset;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (deliveryFrame(mid) < targetPackets)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+};
+
+ExportRates exportRates(const Timeline *scratch, const QVariantMap &context, const QVariantMap &spec, double fallbackFps) {
+    ExportRates r;
+    if (scratch && scratch->profile() && scratch->profile()->frame_rate_num() > 0 && scratch->profile()->frame_rate_den() > 0) {
+        r.timelineNum = scratch->profile()->frame_rate_num();
+        r.timelineDen = scratch->profile()->frame_rate_den();
+    } else {
+        const auto profile = context.value(QStringLiteral("profile")).toMap();
+        const int num = profile.value(QStringLiteral("fpsNum")).toInt();
+        const int den = profile.value(QStringLiteral("fpsDen")).toInt();
+        if (num > 0 && den > 0) {
+            r.timelineNum = num;
+            r.timelineDen = den;
+        } else {
+            const double fps = fallbackFps > 0.0 ? fallbackFps : 25.0;
+            const AVRational q = av_d2q(fps, 100000);
+            if (q.num > 0 && q.den > 0) { r.timelineNum = q.num; r.timelineDen = q.den; }
+        }
+    }
+    r.deliveryNum = r.timelineNum;
+    r.deliveryDen = r.timelineDen;
+    if (ExportSpec::sequenceFormat(ExportSpec::normalized(spec)).isEmpty()) {
+        const QString converted = ExportSpec::convertedRate(spec, r.timelineFps());
+        AVRational parsed{r.deliveryNum, r.deliveryDen};
+        if (!converted.isEmpty() && av_parse_video_rate(&parsed, converted.toLatin1().constData()) >= 0
+            && parsed.num > 0 && parsed.den > 0) {
+            r.deliveryNum = parsed.num;
+            r.deliveryDen = parsed.den;
+        }
+    }
+    return r;
+}
+
 // What marks an export's working folder as in use, inside it.
 QString exportOwnerFile(const QString &folder) { return folder + QStringLiteral("/.owner"); }
 
@@ -699,7 +773,11 @@ void PlayerWorker::finishExportStage(bool ok) {
             return;
         }
         m_exportSegments.append(last);
-        m_exportSegmentFrames.append(m_exportFrames - std::accumulate(m_exportSegmentFrames.cbegin(), m_exportSegmentFrames.cend(), 0));
+        const ExportRates rates = exportRates(m_exportScratch.get(), m_exportContext, m_exportSpec, m_exportFps);
+        const qint64 totalPackets = rates.deliveryFrame(m_exportFrames);
+        const qint64 prevPackets = std::accumulate(m_exportSegmentFrames.cbegin(), m_exportSegmentFrames.cend(), qint64(0));
+        const int lastPackets = countVideoFrames(last);
+        m_exportSegmentFrames.append(lastPackets > 0 ? lastPackets : int(qMax<qint64>(0, totalPackets - prevPackets)));
         if (m_exportSpec.value(QStringLiteral("audio")).toBool()) {
             // Pictures stream-copy together frame-exactly; sound does not: each
             // segment's encoder primes its start and pads its end to a whole
@@ -731,10 +809,11 @@ void PlayerWorker::joinExportSegments() {
     }
     // Each segment's exact length places the next: its own duration also
     // counts its sound's priming and padding, a frame's drift at a seam.
-    const double fps = m_exportFps > 0.0 ? m_exportFps : 25.0;
+    const ExportRates rates = exportRates(m_exportScratch.get(), m_exportContext, m_exportSpec, m_exportFps);
+    const double fps = rates.timelineFps() > 0.0 ? rates.timelineFps() : 25.0;
     for (int i = 0; i < m_exportSegments.size(); ++i) {
         f.write(QStringLiteral("file '%1'\n").arg(QString(m_exportSegments.at(i)).replace(QLatin1Char('\''), QStringLiteral("'\\''"))).toUtf8());
-        f.write(QStringLiteral("duration %1\n").arg(m_exportSegmentFrames.value(i) / fps, 0, 'f', 9).toUtf8());
+        f.write(QStringLiteral("duration %1\n").arg(rates.segmentSeconds(m_exportSegmentFrames.value(i)), 0, 'f', 9).toUtf8());
     }
     f.close();
     m_exportStage = ExportStage::Concat;
@@ -1043,6 +1122,7 @@ void PlayerWorker::pauseExport() {
             m_exportLoudnessGain = m_exportSink->gain;
             m_exportLoudnessCeiling = m_exportSink->ceiling;
         }
+        const int timelineWritten = m_exportSink ? m_exportSink->written.load() : 0;
         m_exportSink.reset();
         const QString target = exportStageTarget();
         const QString part = target + (m_exportAudioPass ? QStringLiteral(".audio.part") : QStringLiteral(".part"));
@@ -1056,9 +1136,12 @@ void PlayerWorker::pauseExport() {
                 const QString seg = target + QStringLiteral(".seg%1").arg(m_exportSegments.size() + 1);
                 QFile::remove(seg);
                 if (QFile::rename(part, seg)) {
+                    const ExportRates rates = exportRates(m_exportScratch.get(), m_exportContext, m_exportSpec, m_exportFps);
                     m_exportSegments.append(seg);
                     m_exportSegmentFrames.append(done);
-                    m_exportCheckpoint = qMin(m_exportFrames, m_exportCheckpoint + done);
+                    const qint64 packetsSoFar = std::accumulate(m_exportSegmentFrames.cbegin(), m_exportSegmentFrames.cend(), qint64(0));
+                    const int hint = qMin(m_exportFrames, m_exportCheckpoint + qMax(0, timelineWritten));
+                    m_exportCheckpoint = rates.timelineOffsetForPackets(m_exportCheckpoint, m_exportFrames, hint, packetsSoFar);
                     appendExportLog(QStringLiteral("Paused after frame %1 of %2").arg(m_exportCheckpoint).arg(m_exportFrames));
                 } else {
                     QFile::remove(part);
@@ -1087,22 +1170,38 @@ void PlayerWorker::resumeExport() {
         return;
     }
     if (m_exportStage == ExportStage::Render) {
-        if (m_exportCheckpoint >= m_exportFrames && !m_exportAudioPass) {
+        const ExportRates rates = exportRates(m_exportScratch.get(), m_exportContext, m_exportSpec, m_exportFps);
+        const bool allVideoWritten = m_exportCheckpoint >= m_exportFrames
+            || (ExportSpec::sequenceFormat(m_exportSpec).isEmpty()
+                && m_exportSpec.value(QStringLiteral("video")).toBool()
+                && !m_exportSegments.isEmpty()
+                && rates.deliveryFrame(m_exportCheckpoint) >= rates.deliveryFrame(m_exportFrames));
+        if (allVideoWritten && !m_exportAudioPass) {
             // Everything was already written when it paused.
             const QString target = exportStageTarget();
             if (m_exportSegments.isEmpty()) {  // an image sequence keeps no segments
                 afterRenderStage(target + QStringLiteral(".part"));
                 return;
             }
-            const QString last = m_exportSegments.takeLast();
-            m_exportSegmentFrames.removeLast();
-            if (m_exportSegments.isEmpty()) {
-                QFile::rename(last, target + QStringLiteral(".part"));
-                afterRenderStage(target + QStringLiteral(".part"));
-            } else {
-                QFile::rename(last, target + QStringLiteral(".part"));
-                finishExportStage(true);
+            const bool needsAudio = m_exportSpec.value(QStringLiteral("audio")).toBool()
+                                    && (m_exportSegments.size() > 1 || m_exportCheckpoint < m_exportFrames);
+            if (needsAudio) {
+                appendExportLog(QStringLiteral("Rendering the sound in one pass for a seamless join"));
+                m_exportAudioPass = true;
+                emit exportStageChanged(QStringLiteral("join"));
+                if (!buildExportScratch())
+                    return;
+                startExportStage();
+                return;
             }
+            if (m_exportSegments.size() == 1) {
+                const QString only = m_exportSegments.takeLast();
+                m_exportSegmentFrames.removeLast();
+                QFile::rename(only, target + QStringLiteral(".part"));
+                afterRenderStage(target + QStringLiteral(".part"));
+                return;
+            }
+            joinExportSegments();
             return;
         }
         if (!buildExportScratch())

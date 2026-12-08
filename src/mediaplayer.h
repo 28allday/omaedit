@@ -139,9 +139,10 @@ private:
     struct Single {
         QString original, mode;
         QVariantMap project, sources;
-        bool wanted = false;   // drawOnEngine was called
-        bool refused = false;  // the engine does not draw this file: the native decoder does
-        bool proved = false;   // it has made a picture of it
+        bool wanted = false;     // drawOnEngine was called
+        bool refused = false;    // the engine does not draw this file: the native decoder does
+        bool proved = false;     // it has made a picture of it
+        bool configured = false; // `timeline` currently holds this file's clip and settings
         bool cpu = false;
         std::unique_ptr<Timeline> timeline;
         QVariantMap management;  // what `timeline` was made with
@@ -149,5 +150,6 @@ private:
     bool m_engineDrew = false;
     QSize m_drawSize;    // see setViewerDraw
     QVariant m_shownAs;
+    void close(bool keepEngine);
     Timeline *single();
 };

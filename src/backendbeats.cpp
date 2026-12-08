@@ -1,6 +1,7 @@
 #include "backend_p.h"
 #include "audiotimeline.h"
 #include "retimemap.h"
+#include <limits>
 
 // ── Beat maps: the beats of a recording's music, on its library clips ─────
 
@@ -27,6 +28,7 @@ void Backend::setupBeats() {
     connect(this, &Backend::beatMapsChanged, this, forget);
     connect(m_beatMapper, &BeatMapper::finished, this,
             [this](const QString &path, const QVariantMap &result, const QString &error, bool cancelled) {
+        m_beatJobs.remove(path);
         const QString name = QFileInfo(path).fileName();
         QString message;
         const bool found = !result.value(QStringLiteral("beats")).toList().isEmpty();
@@ -130,6 +132,7 @@ bool Backend::mapBeats(int libraryIndex) {
     }
     if (!m_beatMapper->map(path))
         return false;
+    m_beatJobs.insert(path);
     setStatus(tr("Mapping the beats of %1…").arg(name));
     return true;
 }
@@ -164,7 +167,10 @@ void Backend::clearBeatMapOn(int track, int index) {
         }
 }
 
-void Backend::cancelBeatMap(const QString &path) { m_beatMapper->cancel(path); }
+void Backend::cancelBeatMap(const QString &path) {
+    m_beatJobs.remove(path);
+    m_beatMapper->cancel(path);
+}
 
 QVariantMap Backend::beatMapOf(const QString &path) const {
     const auto it = m_beatTimes.constFind(path);
@@ -200,12 +206,28 @@ QVector<Backend::BeatAt> Backend::beatLinesOfEntry(const QVariantMap &e) const {
     // The file's time, in seconds, at `frame` frames into the clip.
     std::function<double(double)> at;
     RetimeMap map;
+    double clipMin = -std::numeric_limits<double>::infinity();
+    double clipMax = std::numeric_limits<double>::infinity();
     if (e.contains(ClipKey::audioTiming)) {
-        AudioTimeline::Time in;
-        if (!AudioTimeline::readTime(e.value(ClipKey::audioTiming).toMap().value(QStringLiteral("in")), &in) || in.rate <= 0)
+        const QVariantMap timing = e.value(ClipKey::audioTiming).toMap();
+        AudioTimeline::Time in, tStart, tDuration;
+        if (!AudioTimeline::readTime(timing.value(QStringLiteral("in")), &in) || in.rate <= 0)
             return frames;
-        const double start = double(in.ticks) / double(in.rate);
-        at = [=](double frame) { const double t = start + frame / fps; return speed < 0 ? duration - t : t; };
+        const double inSec = double(in.ticks) / double(in.rate);
+        double subFrame = 0.0;
+        if (AudioTimeline::readTime(timing.value(QStringLiteral("start")), &tStart) && tStart.rate > 0)
+            subFrame = double(tStart.ticks) / double(tStart.rate) * fps - e.value(ClipKey::start).toDouble();
+        if (AudioTimeline::readTime(timing.value(QStringLiteral("duration")), &tDuration) && tDuration.rate > 0 && tDuration.ticks > 0) {
+            const double durSec = double(tDuration.ticks) / double(tDuration.rate);
+            const double a = speed < 0 ? duration - (inSec + durSec) : inSec;
+            const double b = speed < 0 ? duration - inSec : inSec + durSec;
+            clipMin = std::min(a, b);
+            clipMax = std::max(a, b);
+        }
+        at = [=](double frame) {
+            const double t = inSec + (frame - subFrame) / fps;
+            return speed < 0 ? duration - t : t;
+        };
     } else if (!retime.isEmpty() || (marked && !qFuzzyCompare(effective, 1.))) {
         const int nativeFrames = int(firstPositive(meta, {"sourceDuration", "duration"}));
         if (!map.set(retime.isEmpty() ? RetimeMap::conform(nativeFrames, native, fps, speed, factor, origin) : retime))
@@ -234,7 +256,8 @@ QVector<Backend::BeatAt> Backend::beatLinesOfEntry(const QVariantMap &e) const {
     double from = at(0);
     for (int frame = 0; frame < length; ++frame) {
         const double to = at(frame + 1);
-        const double low = std::min(from, to), high = std::max(from, to);
+        const double low = std::max(clipMin, std::min(from, to));
+        const double high = std::min(clipMax, std::max(from, to));
         if (high > low) {
             for (auto beat = std::lower_bound(beats.cbegin(), beats.cend(), low); beat != beats.cend() && *beat < high; ++beat) {
                 // The frame the beat starts in or, past its middle, the next.

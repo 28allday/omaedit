@@ -56,16 +56,15 @@ Rectangle {
             ctx.stroke()
         }
     }
-    Column {
-        anchors.right: parent.right
+    Item {
+        anchors.fill: parent
         anchors.rightMargin: 2
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
         Repeater {
             model: [-6, -12, -18, -24, -30, -36]
             delegate: Text {
                 required property var modelData
-                y: root.yFor(modelData) - height / 2
+                anchors.right: parent.right
+                y: Math.max(0, Math.min(parent.height - height, root.yFor(modelData) - height / 2))
                 text: String(modelData)
                 font.family: Theme.monoFamily
                 font.pixelSize: Theme.fsLabel - 2

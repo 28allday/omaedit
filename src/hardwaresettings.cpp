@@ -64,6 +64,7 @@ void HardwareSettings::setInterfaceRenderingPreference(const QString &preference
     const bool retry=QSettings().contains("hardware/interfaceFailure");
     if(preference==m_interfaceRenderingPreference && !retry)return;
     QSettings().remove("hardware/interfaceFailure");
+    QSettings().remove("hardware/interfaceProbeCache");
     m_interfaceRenderingPreference=preference;QSettings().setValue("hardware/interfaceRendering",preference);
     m_interfaceRenderingRestartRequired=retry || preference!=m_interfaceInitialPreference;
     emit interfaceRenderingPreferenceChanged();emit infoChanged();

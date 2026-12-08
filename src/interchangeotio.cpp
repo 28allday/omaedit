@@ -85,7 +85,7 @@ bool writeOtio(const Document &doc, const QString &path, QString *error) {
                 clip->set_enabled(item.enabled);
                 if (!qFuzzyCompare(a, 1.0) || item.speed < 0) clip->effects().push_back(new otio::LinearTimeWarp("Speed", "LinearTimeWarp", item.speed));
                 for (const Marker &m : item.markers)
-                    clip->markers().push_back(new otio::Marker(str(m.text), TimeRange(RationalTime(qRound64(m.frame * a) - range.start_time().value() < 0 ? 0 : qRound64(m.frame * a) - range.start_time().value(), fps), RationalTime(1, fps)),
+                    clip->markers().push_back(new otio::Marker(str(m.text), TimeRange(RationalTime(qMax<qint64>(0, qRound64(m.frame * a)), fps), RationalTime(1, fps)),
                         m.type == QStringLiteral("todo") ? otio::Marker::Color::red : otio::Marker::Color::green));
                 t->append_child(clip, &err);
                 if (item.transitionOut > 0)
@@ -157,15 +157,27 @@ bool readOtio(const QString &path, Document *doc, QString *error) {
                 if (m.count("muted")) track.muted = std::any_cast<bool>(m.at("muted")); }
         } catch (const std::bad_any_cast &) {}
         int cursor = 0; int pendingIn = 0;
+        int pendingTransOut = 0; bool hasPendingTransition = false;
+        auto clearPendingTransition = [&] {
+            if (hasPendingTransition && !track.items.isEmpty()) {
+                track.items.last().duration -= pendingTransOut;
+                track.items.last().transitionOut = 0;
+            }
+            hasPendingTransition = false;
+            pendingTransOut = 0;
+            pendingIn = 0;
+        };
         for (const auto &c : t->children()) {
             if (auto *tr = dynamic_cast<otio::Transition *>(c.value)) {
+                if (track.items.isEmpty())
+                    continue; // ignore leading transition with no outgoing clip
                 const int in = frames(tr->in_offset(), fps), out = frames(tr->out_offset(), fps);
-                if (!track.items.isEmpty()) {
-                    // The outgoing side owns the whole overlap: extend it by the part after the cut.
-                    Item &prev = track.items.last();
-                    prev.duration += out; prev.transitionOut = in + out;
-                }
+                // The outgoing side owns the whole overlap: extend it by the part after the cut.
+                Item &prev = track.items.last();
+                prev.duration += out; prev.transitionOut = in + out;
                 pendingIn = out; // the next item starts after the cut + out
+                pendingTransOut = out;
+                hasPendingTransition = true;
                 continue;
             }
             auto *item = dynamic_cast<otio::Item *>(c.value);
@@ -209,12 +221,14 @@ bool readOtio(const QString &path, Document *doc, QString *error) {
                 }
                 out.audioOnly = track.kind == Track::Audio;
                 for (const auto &m : clip->markers())
-                    if (m) out.markers.append({int(qRound64((frames(range.start_time(), fps) - rebase + frames(m->marked_range().start_time(), fps)) / a)), qstr(m->name()), m->color() == otio::Marker::Color::red ? QStringLiteral("todo") : QString()});
+                    if (m) out.markers.append({int(qRound64((frames(m->marked_range().start_time(), fps) - rebase) / a)), qstr(m->name()), m->color() == otio::Marker::Color::red ? QStringLiteral("todo") : QString()});
                 const QVariantMap extras = editorExtras(clip->metadata());
                 for (auto e = extras.constBegin(); e != extras.constEnd(); ++e) out.extras.insert(e.key(), e.value());
             } else if (dynamic_cast<otio::Gap *>(item)) {
-                // Empty stretches are implied by the next item's start.
-                cursor += duration; pendingIn = 0; continue;
+                // Empty stretches are implied by the next item's start; clear any
+                // dangling transition that preceded this gap.
+                clearPendingTransition();
+                cursor += duration; continue;
             } else if (auto *stack = dynamic_cast<otio::Stack *>(item)) {
                 out.kind = Item::Gap; out.generator = QStringLiteral("nest");
                 doc->notes.append(QStringLiteral("%1: nested stack placed as a gap").arg(out.name.isEmpty() ? QStringLiteral("Nested") : out.name));
@@ -223,9 +237,16 @@ bool readOtio(const QString &path, Document *doc, QString *error) {
                 if (depth < 2) readTrack(inner, depth + 1);
                 out.kind = Item::Gap;
             }
-            if (out.duration > 0) track.items.append(out);
+            if (out.duration > 0) {
+                track.items.append(out);
+                hasPendingTransition = false;
+                pendingTransOut = 0;
+            } else {
+                clearPendingTransition();
+            }
             cursor += duration; pendingIn = 0;
         }
+        clearPendingTransition();
         doc->tracks.append(track);
     };
     for (const auto &child : timeline->tracks()->children())

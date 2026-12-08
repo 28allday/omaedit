@@ -130,14 +130,27 @@ void Backend::open(const QUrl &url, bool appendWhenImported) {
     }
 
     const QString path = url.toLocalFile();
+    const auto dropRestore = [this](const QString &p) {
+        if (!p.isEmpty() && m_restorePending.remove(p)) {
+            m_pendingRanges.remove(p);
+            m_pendingMeta.remove(p);
+            m_pendingSubclips.remove(p);
+            m_relinkAt.remove(p);
+            if (m_restorePending.isEmpty())
+                m_restoreOrder.clear();
+            updateBusy();
+        }
+    };
     // "Open with" and drag-in should treat a project file as a project.
     if (ProjectFile::isProject(path)) {
+        dropRestore(path);
         loadProject(url);
         return;
     }
     if (!QFileInfo::exists(path)) {
+        dropRestore(path);
         setStatus(tr("%1 was not found. It may have been moved or deleted.").arg(displayNameFor(url)));
-        if (m_backgroundTasks) m_backgroundTasks->post("error", tr("Could not open project"), m_status);
+        if (m_backgroundTasks) m_backgroundTasks->post("error", tr("Could not open media"), m_status);
         return;
     }
 
@@ -147,6 +160,7 @@ void Backend::open(const QUrl &url, bool appendWhenImported) {
         if (entry.value(QStringLiteral("path")).toString() != path)
             continue;
         if (!entry.value(QStringLiteral("offline")).toBool()) {
+            dropRestore(path);
             setStatus(tr("%1 is already in the library.").arg(displayNameFor(url)));
             return;
         }
@@ -176,7 +190,9 @@ void Backend::open(const QUrl &url, bool appendWhenImported) {
         m_importMarks.insert(path, {m_dirty, m_undoText});
         setDirty(true); // a new import belongs to the project file
     }
-    setBusy(true);
+    if (!m_restorePending.contains(path))
+        ++m_openPending[path];
+    updateBusy();
     setStatus(tr("Importing %1…").arg(displayNameFor(url)));
     emit importRequested(path);
 }
@@ -194,8 +210,10 @@ void Backend::libraryRowsMoved(int at, int count) {
 
 void Backend::onImported(bool ok, const QString &path, const QVariantMap &meta,
                          const QImage &thumbnail) {
-    // A project's clips are probed side by side: busy until the last is in.
-    setBusy(m_restorePending.size() > (m_restorePending.contains(path) ? 1 : 0));
+    if (const auto openIt = m_openPending.find(path); openIt != m_openPending.end()) {
+        if (--openIt.value() <= 0)
+            m_openPending.erase(openIt);
+    }
 
     if (!ok) {
         if (m_appendAfterImport == path)
@@ -222,6 +240,7 @@ void Backend::onImported(bool ok, const QString &path, const QVariantMap &meta,
             m_relinkAt.remove(path);
             if (m_restorePending.remove(path) && m_restorePending.isEmpty())
                 m_restoreOrder.clear();
+            updateBusy();
             emit libraryChanged();
             setStatus(tr("Could not read %1. It stays in the library as offline media.").arg(QFileInfo(path).fileName()));
             emit failed(m_status);
@@ -229,6 +248,7 @@ void Backend::onImported(bool ok, const QString &path, const QVariantMap &meta,
         }
         m_pendingRanges.remove(path);
         m_relinkAt.remove(path);
+        updateBusy();
         // Nothing entered the project: give back the clean state, unless an
         // edit landed while the probe ran.
         const auto mark = m_importMarks.constFind(path);
@@ -294,6 +314,7 @@ void Backend::onImported(bool ok, const QString &path, const QVariantMap &meta,
         if (m_restorePending.isEmpty())
             m_restoreOrder.clear();
     }
+    updateBusy();
     if (const auto relink = m_relinkAt.constFind(path); relink != m_relinkAt.constEnd()) {
         at = qBound(0, relink.value(), m_library.size());
         m_relinkAt.erase(relink);

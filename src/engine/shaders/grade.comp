@@ -13,11 +13,11 @@ layout(push_constant) uniform Push {
     int kind;     // GradeOp::Kind
     int channel;
     float amount;
-    int has;      // 1: a, 2: b, 4: mask
+    int has;      // 1: a, 2: b, 4: mask, 8: external matte
 } pc;
 
 const int Correct = 0, Box = 1, Detail = 2, Program = 3, Mask = 4, Grow = 5, Blur = 6, Key = 7, Mix = 8, Sum = 9,
-          Split = 10, Copy = 11, Clear = 12, MatteView = 13, People = 14;
+          Split = 10, Copy = 11, Clear = 12, MatteView = 13, People = 14, ExternalMatte = 15;
 // grade.h's node:: and mask:: offsets.
 const int Lift = 0, Gamma = 3, Gain = 6, Offset = 9, Contrast = 12, Pivot = 13, Exposure = 14, Black = 15, White = 16,
           Angle = 17, Saturation = 18, Flags = 19, Pushes = 20, WarpCount = 44, Warps = 45, MaxWarps = 64, MaxPoints = 64;
@@ -232,6 +232,13 @@ void main() {
     } else if (pc.kind == People) {
         // `a` is the picture the network cut out: its alpha is the matte.
         o = vec4(hasA ? a.a : 1.0, 0.0, 0.0, 1.0);
+    } else if (pc.kind == ExternalMatte) {
+        float sampleVal = 0.0;
+        if ((pc.has & 8) != 0) {
+            vec4 m = texture(table, (vec2(p) + 0.5) / vec2(pc.size));
+            sampleVal = pc.channel != 0 ? m.a : (11.0 * m.r + 16.0 * m.g + 5.0 * m.b) / 32.0;
+        }
+        o = vec4(unit((hasA ? a.r : 1.0) * sampleVal), 0.0, 0.0, 1.0);
     }
     imageStore(target, p, o);
 }

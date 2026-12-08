@@ -293,10 +293,13 @@ void PlayerWorker::setSpeed(double speed) {
             if(mix.value("automation")=="write" && !m_timeline.trackLocked(t))
                 for(const auto &key:QStringList{"volume","pan"})m_automationWrites[QString::number(t)+":"+key]={t,key,mix.value(key).toDouble(),mix};}
     }
+    const double previousSpeed = m_speed;
     const bool parkedFine=speed==0. && m_speed==1. && !m_sourceMode && parkFinePlayback();
     if (!parkedFine) settlePlayback();
     if (m_speed!=0. && !m_sourceMode && !parkedFine) { m_fineAudioPosition.clear(); m_fineAudioContext.clear(); m_fineAudioFrame=-1; }
     m_speed = speed;
+    if (m_speed == 1.0 && previousSpeed != 1.0 && m_audioFailed && !qEnvironmentVariableIsSet("OMAEDIT_SILENT"))
+        m_audioFailed = false;
     updateBackgroundRenderBusy();
     if (m_speed == 0.0 || activeEmpty()) {
         m_speed = 0.0;
@@ -1119,7 +1122,7 @@ QList<float> PlayerWorker::levelsFor(const QByteArray &audio, int channels) {
     for (int c = 0; c < channels; ++c) {
         double peak = 0.0;
         for (int i = 0; i < frames; ++i)
-            peak = qMax(peak, qAbs(samples[i * channels + c]) / 32768.0);
+            peak = qMax(peak, qAbs(int(samples[i * channels + c])) / 32768.0);
         levels.append(peak > 0.0
                           ? float(qMax(-100.0, 20.0 * std::log10(peak)))
                           : -100.0f);

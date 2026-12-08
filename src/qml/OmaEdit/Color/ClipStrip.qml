@@ -193,6 +193,7 @@ Rectangle {
     Connections {
         target: root
         function onCurrentIndexChanged() { var i = list.currentIndexInList(); if (i >= 0) list.positionViewAtIndex(i, ListView.Contain) }
+        function onCurrentTrackChanged() { var i = list.currentIndexInList(); if (i >= 0) list.positionViewAtIndex(i, ListView.Contain) }
     }
     EmptyState {
         anchors.centerIn: parent

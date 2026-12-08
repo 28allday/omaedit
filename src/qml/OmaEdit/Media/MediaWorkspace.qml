@@ -77,6 +77,20 @@ Item {
     property var selection: []
     property int currentIndex: -1
     property int anchorIndex: -1
+    signal currentIndexEdited(int index)
+    function setCurrentIndex(index) {
+        currentIndex = index
+        currentIndexEdited(index)
+    }
+    function resetProjectViewState() {
+        filterKind = ""
+        filterValue = ""
+        advancedRules = ({})
+        selection = []
+        currentTimeline = ""
+        anchorIndex = -1
+        page = 0
+    }
 
     // ── Outputs ─────────────────────────────────────────────────────────────
     signal operationRequested(string kind)
@@ -316,7 +330,7 @@ Item {
     }
     function selectTimeline(id) {
         selection = []
-        currentIndex = -1
+        setCurrentIndex(-1)
         anchorIndex = -1
         currentTimeline = id
     }
@@ -387,7 +401,7 @@ Item {
     onClipsChanged: {
         var kept = selection.filter(function (i) { return i < clips.length })
         if (kept.length !== selection.length) selection = kept
-        if (currentIndex >= clips.length) currentIndex = clips.length - 1
+        if (currentIndex >= clips.length) setCurrentIndex(clips.length - 1)
     }
 
     // ── Selection ───────────────────────────────────────────────────────────
@@ -408,12 +422,12 @@ Item {
             selection = [index]
             anchorIndex = index
         }
-        currentIndex = index
+        setCurrentIndex(index)
         root.clipActivated(index)
     }
     function selectAll() {
         selection = filtered.map(function (r) { return r.index })
-        if (selection.length > 0 && currentIndex < 0) currentIndex = selection[0]
+        if (selection.length > 0 && currentIndex < 0) setCurrentIndex(selection[0])
     }
     function targets() {
         return selection.length > 0 ? selection : (currentIndex >= 0 ? [currentIndex] : [])
@@ -697,8 +711,8 @@ Item {
 
     ContextMenu {
         id: projectMenu
-        MenuAction { text: qsTr("Open Project…"); shortcut: "Ctrl+O"; onTriggered: root.openProjectRequested() }
-        MenuAction { text: qsTr("Import Files…"); shortcut: "Ctrl+I"; onTriggered: root.importRequested() }
+        MenuAction { text: qsTr("Open Project…"); commandId: "project.open"; onTriggered: root.openProjectRequested() }
+        MenuAction { text: qsTr("Import Files…"); commandId: "media.import"; onTriggered: root.importRequested() }
         MenuAction { text: qsTr("Import Folder…"); onTriggered: root.importFolderRequested() }
     }
     ContextMenu {
@@ -714,7 +728,7 @@ Item {
         MenuAction { text: qsTr("Move Selected to Bin…"); enabled: root.targets().length > 0; onTriggered: root.binRequested("", false, true) }
         MenuAction { text: qsTr("Filter Media…"); onTriggered: root.filtersRequested() }
         MenuAction { text: qsTr("Clear Filters"); onTriggered: { root.advancedRules = ({}); root.filterKind = ""; root.filterValue = ""; filterBar.searchText = ""; filterBar.mediaFilter = 0; filterBar.typeFilter = ""; filterBar.ratingFilter = 0; filterBar.tagFilter = "" } }
-        MenuAction { text: qsTr("Select All"); commandId: "media.select-all"; shortcut: "Ctrl+A"; onTriggered: Commands.registry ? Commands.trigger(commandId) : root.selectAll() }
+        MenuAction { text: qsTr("Select All"); commandId: "media.select-all"; onTriggered: Commands.registry ? Commands.trigger(commandId) : root.selectAll() }
         MenuAction {
             text: qsTr("Remove Selected from Project…")
             enabled: root.targets().length > 0

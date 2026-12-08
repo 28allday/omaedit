@@ -1,352 +1,22 @@
 #include "timeline_p.h"
 
-static double opacityOf(edit::Producer *cut);
-
 namespace {
 
-// The clip's crop as fractions trimmed off each edge (0 = untouched).
-bool clipCrop(edit::Producer *cut, double *l, double *r, double *t, double *b,
-              double *feather = nullptr, bool *invert = nullptr) {
-    *l = 0.0;
-    *r = 0.0;
-    *t = 0.0;
-    *b = 0.0;
-    if (feather)
-        *feather = 0.0;
-    if (invert)
-        *invert = false;
-    if (!cut)
-        return false;
-    for (int i = 0; i < cut->filter_count(); ++i) {
-        std::unique_ptr<edit::Filter> f(cut->filter(i));
-        if (!f || !f->is_valid())
-            continue;
-        const char *marker = f->get("omavid:crop");
-        if (!marker || !*marker)
-            continue;
-        const QStringList parts =
-            QString::fromUtf8(marker).split(QLatin1Char(' '));
-        // Four values before feather/invert existed; six since.
-        if (parts.size() != 4 && parts.size() != 6)
-            continue;
-        *l = parts.at(0).toDouble();
-        *r = parts.at(1).toDouble();
-        *t = parts.at(2).toDouble();
-        *b = parts.at(3).toDouble();
-        if (feather)
-            *feather = parts.size() >= 6 ? parts.at(4).toDouble() : 0.0;
-        if (invert)
-            *invert = parts.size() >= 6 && parts.at(5).toInt() != 0;
-        return true;
-    }
-    return false;
-}
-
-// The clip's colour correction, parsed off its eq filter's marker.
-void clipColor(edit::Producer *cut, double *b, double *c, double *s) {
-    *b = 0.0;
-    *c = 1.0;
-    *s = 1.0;
-    if (!cut)
-        return;
-    for (int i = 0; i < cut->filter_count(); ++i) {
-        std::unique_ptr<edit::Filter> f(cut->filter(i));
-        if (!f || !f->is_valid())
-            continue;
-        const char *marker = f->get("omavid:color");
-        if (!marker || !*marker)
-            continue;
-        const QStringList parts =
-            QString::fromUtf8(marker).split(QLatin1Char(' '));
-        if (parts.size() != 3)
-            continue;
-        *b = parts.at(0).toDouble();
-        *c = parts.at(1).toDouble();
-        *s = parts.at(2).toDouble();
-        return;
-    }
-}
-
-// The clip's static volume adjustment in dB (0 = untouched).
-double clipVolume(edit::Producer *cut) {
-    if (!cut)
-        return 0.0;
-    for (int i = 0; i < cut->filter_count(); ++i) {
-        std::unique_ptr<edit::Filter> f(cut->filter(i));
-        if (f && f->is_valid() && f->get("omavid:volume"))
-            return f->get_double("omavid:volume"); // "level" is an animation on a keyed clip
-    }
-    return 0.0;
-}
-
-// The clip's stereo pan, off its panner filter's marker (0 = centred).
-double clipPanOf(edit::Producer *cut) {
-    if (!cut)
-        return 0.0;
-    for (int i = 0; i < cut->filter_count(); ++i) {
-        std::unique_ptr<edit::Filter> f(cut->filter(i));
-        if (f && f->is_valid() && f->get("omavid:pan"))
-            return f->get_double("omavid:pan");
-    }
-    return 0.0;
-}
-
-// One part of a clip's snapshot entry each, read from its cut. appendClipEntries
-// calls them in this order; a later one may overrule an earlier (an adjustment
-// clip renames itself last).
-// Fades, keyframes, level, opacity, pan and EQ.
-static void readLevels(edit::ClipInfo *info, ClipEntry &entry) {
+// Read every cut-attached attribute in one pass over the cut's filters (plus
+// the shared helpers that decode fades, keyframes, rect and video effects).
+static void readCutAttributes(edit::ClipInfo *info, ClipEntry &entry) {
     int fadeIn = 0, fadeOut = 0;
-    fadeLengths(info->cut, info->frame_in, info->frame_out,
-                &fadeIn, &fadeOut);
+    fadeLengths(info->cut, info->frame_in, info->frame_out, &fadeIn, &fadeOut);
     entry.fadeIn = fadeIn;
     entry.fadeOut = fadeOut;
-    for(int f=0;info->cut && f<info->cut->filter_count();++f){std::unique_ptr<edit::Filter> filter(info->cut->filter(f));
-        if(filter && filter->get("omavid:audioCurve"))entry.audioCurve = QString::fromUtf8(filter->get("omavid:audioCurve"));}
-
-    QVariantMap editKeys;
-    for(int i=0;info->cut && i<info->cut->filter_count();++i){std::unique_ptr<edit::Filter> f(info->cut->filter(i));if(!f)continue;
-        if(f->get("omavid:editKeys")){const auto keys=QJsonDocument::fromJson(f->get("omavid:editKeys")).toVariant().toMap();for(auto it=keys.begin();it!=keys.end();++it)editKeys[it.key()]=it.value();}
-        if(f->get("omavid:effectOrder"))entry.effectOrder = QJsonDocument::fromJson(f->get("omavid:effectOrder")).toVariant().toStringList();
-    }
-    entry.editKeys = editKeys;
-    entry.volume = clipVolume(info->cut);
     entry.volumeKf = volumeKfOf(info->cut);
-    entry.opacity = opacityOf(info->cut);
     entry.opacityKf = opacityKfOf(info->cut);
-    entry.pan = clipPanOf(info->cut);
-    {
-        QString eq;
-        if (info->cut) {
-            for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-                std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-                const char *marker =
-                    f && f->is_valid() ? f->get("omavid:eq") : nullptr;
-                if (marker && *marker) {
-                    eq = QString::fromUtf8(marker);
-                    break;
-                }
-            }
-        }
-        entry.eq = std::move(eq);
-    }
-}
-
-// What the clip is marked as: gap, disabled, label, scaling, category, link, markers, takes, the original of a render.
-static void readTags(edit::ClipInfo *info, ClipEntry &entry) {
-    entry.gap = info->producer
-                     && info->producer->get_int("omavid:gap") != 0;
-    bool disabled = false;
-    if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count() && !disabled; ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            disabled = f && f->is_valid() && f->get("omavid:disabled");
-        }
-    }
-    entry.disabled = disabled;
-    QString label;
-    if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            const char *marker =
-                f && f->is_valid() ? f->get("omavid:label") : nullptr;
-            if (marker && *marker) {
-                label = QString::fromUtf8(marker);
-                break;
-            }
-        }
-    }
-    entry.label = label;
-    if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            const char *scaling = f && f->is_valid() ? f->get("omavid:scaling") : nullptr;
-            if (scaling && render::isScalingKey(QString::fromUtf8(scaling))) {
-                entry.scaling = QString::fromUtf8(scaling);
-                break;
-            }
-        }
-    }
-    if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            const char *category = f && f->is_valid() ? f->get("omavid:category") : nullptr;
-            if (category) {
-                entry.category = QString::fromUtf8(category);
-                break;
-            }
-        }
-    }
-    if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            const char *link =
-                f && f->is_valid() ? f->get("omavid:link") : nullptr;
-            if (link && *link) {
-                entry.link = QString::fromUtf8(link);
-                break;
-            }
-        }
-    }
-    if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            const char *json =
-                f && f->is_valid() ? f->get("omavid:markers") : nullptr;
-            if (json && *json) {
-                entry.markers = QJsonDocument::fromJson(json).array().toVariantList();
-                break;
-            }
-        }
-    }
-    if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            const char *json =
-                f && f->is_valid() ? f->get("omavid:original") : nullptr;
-            if (json && *json) {
-                entry.original = QJsonDocument::fromJson(json).object().toVariantMap();
-                entry.rendered = true;
-                break;
-            }
-        }
-    }
-}
-
-// Bypassed attributes, multicam angle, flips, freeze, channel map, blend, lens and stabiliser.
-static void readLooks(edit::ClipInfo *info, ClipEntry &entry) {
-    if (info->cut) {
-        QStringList bypass;
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            if (!f || !f->is_valid() || !f->get_int("disable"))
-                continue;
-            const QString key = bypassKeyOf(*f);
-            if (!key.isEmpty() && !bypass.contains(key))
-                bypass.append(key);
-        }
-        if (!bypass.isEmpty())
-            entry.bypass = bypass;
-    }
-    if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            const char *mcam =
-                f && f->is_valid() ? f->get("omavid:mcam") : nullptr;
-            if (mcam && *mcam) {
-                entry.mcam = QString::fromUtf8(mcam);
-                entry.mcamAngle = f->get_int("omavid:mcamAngle");
-                break;
-            }
-        }
-        bool flipH = false, flipV = false;
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            const char *flip = f && f->is_valid() ? f->get("omavid:flip") : nullptr;
-            if (flip && *flip == 'h')
-                flipH = true;
-            else if (flip && *flip == 'v')
-                flipV = true;
-            const char *freeze = f && f->is_valid() ? f->get("omavid:freeze") : nullptr;
-            if (freeze && *freeze)
-                entry.freeze = f->get_int("omavid:freeze");
-            const char *amap = f && f->is_valid() ? f->get("omavid:audioMap") : nullptr;
-            if (amap && *amap)
-                entry.audioMap = QString::fromUtf8(amap);
-            if (f && f->is_valid() && f->get("omavid:normalize"))
-                entry.normalize = true;
-        }
-        if (flipH)
-            entry.flipH = true;
-        if (flipV)
-            entry.flipV = true;
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            if (!f || !f->is_valid())
-                continue;
-            if (f->get("omavid:blend"))
-                entry.blend = f->get_int("omavid:blend");
-            if (f->get("omavid:lens")) {
-                entry.lensK1 = f->get_double("av.k1");
-                entry.lensK2 = f->get_double("av.k2");
-                entry.lensCx = f->get_double("av.cx");
-                entry.lensCy = f->get_double("av.cy");
-            }
-            if (f->get("omavid:stab")) {
-                QVariantMap stab;
-                const QString results = QString::fromUtf8(f->get("results"));
-                stab.insert(QStringLiteral("results"), results);
-                stab.insert(QStringLiteral("shakiness"), f->get_int("shakiness"));
-                stab.insert(QStringLiteral("smoothing"), f->get_int("smoothing"));
-                stab.insert(QStringLiteral("missing"),
-                            results.isEmpty() || !QFileInfo::exists(results));
-                entry.stab = stab;
-            }
-        }
-    }
-}
-
-// Video effects, and how its dissolve is styled and aligned.
-static void readTransition(edit::ClipInfo *info, ClipEntry &entry) {
+    entry.gap = info->producer && info->producer->get_int("omavid:gap") != 0;
     entry.videoEffects = VideoEffects::read(info->cut);
-    QString mixStyle, mixAlign;
-    int mixExtA = 0, mixExtB = 0;
-    if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            if (!f || !f->is_valid())
-                continue;
-            const char *style = f->get("omavid:mixStyle");
-            if (style && *style)
-                mixStyle = QString::fromUtf8(style);
-            const char *align = f->get("omavid:mixAlign");
-            if (align && *align) {
-                mixAlign = QString::fromUtf8(align);
-                mixExtA = f->get_int("omavid:mixExtA");
-                mixExtB = f->get_int("omavid:mixExtB");
-            }
-        }
-    }
-    entry.mixStyle = std::move(mixStyle);
-    entry.mixAlign = mixAlign;
-    if (!mixAlign.isEmpty()) {
-        entry.mixExtA = mixExtA;
-        entry.mixExtB = mixExtB;
-    }
-}
-
-// The simple colour controls and the Color page's grade.
-static void readColour(edit::ClipInfo *info, ClipEntry &entry) {
-    double colorB = 0, colorC = 1, colorS = 1;
-    clipColor(info->cut, &colorB, &colorC, &colorS);
-    entry.colorB = colorB;
-    entry.colorC = colorC;
-    entry.colorS = colorS;
-    if (info->cut) { // the Color page's grade, its versions and the active one
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            if (!f || !f->is_valid() || !f->get("omavid:grade"))
-                continue;
-            const char *json = f->get("omavid:gradeJson");
-            const QVariantMap g = GradeEngine::pinMaskModels(json && *json ? QJsonDocument::fromJson(json).object().toVariantMap() : QVariantMap());
-            if (!g.isEmpty())
-                entry.grade = g;
-            const char *versions = f->get("omavid:gradeVersions");
-            if (versions && *versions)
-                entry.gradeVersions = GradeEngine::pinVersionMaskModels(QJsonDocument::fromJson(versions).array().toVariantList());
-            entry.gradeVersion = f->get_int("omavid:gradeVersion");
-            break;
-        }
-    }
-}
-
-// Speed, position and size, crop, frame blending; an adjustment clip.
-static void readGeometry(edit::ClipInfo *info, ClipEntry &entry) {
     // Speed is signed: negative plays the material backwards.
-    entry.speed = info->producer
-                         && info->producer->get_double("omavid:speed") != 0.0
-                     ? info->producer->get_double("omavid:speed")
-                     : 1.0;
+    entry.speed = info->producer && info->producer->get_double("omavid:speed") != 0.0
+                      ? info->producer->get_double("omavid:speed")
+                      : 1.0;
     double rx = 0, ry = 0, rw = 1, rh = 1, rot = 0, ax = 0.5, ay = 0.5;
     connectedRect(info->cut, &rx, &ry, &rw, &rh, &rot, &ax, &ay);
     entry.rectX = rx;
@@ -356,37 +26,199 @@ static void readGeometry(edit::ClipInfo *info, ClipEntry &entry) {
     entry.rotation = rot;
     entry.anchorX = ax;
     entry.anchorY = ay;
-    double cl = 0, cr = 0, ct = 0, cb = 0, cf = 0;
-    bool ci = false;
-    clipCrop(info->cut, &cl, &cr, &ct, &cb, &cf, &ci);
-    entry.cropL = cl;
-    entry.cropR = cr;
-    entry.cropT = ct;
-    entry.cropB = cb;
-    entry.cropFeather = cf;
-    entry.cropInvert = ci;
+
+    QVariantMap editKeys;
+    QStringList bypass;
+    QString mixStyle, mixAlign;
+    int mixExtA = 0, mixExtB = 0;
+    bool hasVolume = false, hasOpacity = false, hasPan = false, hasEq = false;
+    bool hasLabel = false, hasScaling = false, hasCategory = false, hasLink = false;
+    bool hasMarkers = false, hasOriginal = false, hasMcam = false, hasColor = false;
+    bool hasGrade = false, hasCrop = false, hasFrameBlend = false, hasAdjust = false;
+
     if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            const char *mode =
-                f && f->is_valid() ? f->get("omavid:frameBlend") : nullptr;
-            if (mode && *mode) {
-                entry.frameBlend = QString::fromUtf8(mode).toInt();
-                break;
+        info->cut->forEachFilter([&](edit::Filter &f) {
+            if (const char *curve = f.get("omavid:audioCurve"))
+                entry.audioCurve = QString::fromUtf8(curve);
+            if (const char *keysJson = f.get("omavid:editKeys")) {
+                const auto keys = QJsonDocument::fromJson(keysJson).toVariant().toMap();
+                for (auto it = keys.cbegin(); it != keys.cend(); ++it)
+                    editKeys[it.key()] = it.value();
             }
-        }
-    }
-    if (info->cut) {
-        for (int fi = 0; fi < info->cut->filter_count(); ++fi) {
-            std::unique_ptr<edit::Filter> f(info->cut->filter(fi));
-            if (f && f->is_valid() && f->get_int("omavid:adjust")) {
+            if (const char *orderJson = f.get("omavid:effectOrder"))
+                entry.effectOrder = QJsonDocument::fromJson(orderJson).toVariant().toStringList();
+            if (!hasVolume && f.get("omavid:volume")) {
+                entry.volume = f.get_double("omavid:volume"); // "level" is an animation on a keyed clip
+                hasVolume = true;
+            }
+            if (!hasOpacity && f.get("omavid:opacity")) {
+                entry.opacity = f.get_double("omavid:opacity");
+                hasOpacity = true;
+            }
+            if (!hasPan && f.get("omavid:pan")) {
+                entry.pan = f.get_double("omavid:pan");
+                hasPan = true;
+            }
+            if (!hasEq) {
+                if (const char *marker = f.get("omavid:eq"); marker && *marker) {
+                    entry.eq = QString::fromUtf8(marker);
+                    hasEq = true;
+                }
+            }
+            if (f.get("omavid:disabled"))
+                entry.disabled = true;
+            if (!hasLabel) {
+                if (const char *marker = f.get("omavid:label"); marker && *marker) {
+                    entry.label = QString::fromUtf8(marker);
+                    hasLabel = true;
+                }
+            }
+            if (!hasScaling) {
+                if (const char *scaling = f.get("omavid:scaling")) {
+                    QString value = QString::fromUtf8(scaling);
+                    if (render::isScalingKey(value)) {
+                        entry.scaling = std::move(value);
+                        hasScaling = true;
+                    }
+                }
+            }
+            if (!hasCategory) {
+                if (const char *category = f.get("omavid:category")) {
+                    entry.category = QString::fromUtf8(category);
+                    hasCategory = true;
+                }
+            }
+            if (!hasLink) {
+                if (const char *link = f.get("omavid:link"); link && *link) {
+                    entry.link = QString::fromUtf8(link);
+                    hasLink = true;
+                }
+            }
+            if (!hasMarkers) {
+                if (const char *json = f.get("omavid:markers"); json && *json) {
+                    entry.markers = QJsonDocument::fromJson(json).array().toVariantList();
+                    hasMarkers = true;
+                }
+            }
+            if (!hasOriginal) {
+                if (const char *json = f.get("omavid:original"); json && *json) {
+                    entry.original = QJsonDocument::fromJson(json).object().toVariantMap();
+                    entry.rendered = true;
+                    hasOriginal = true;
+                }
+            }
+            if (f.get_int("disable")) {
+                const QString key = bypassKeyOf(f);
+                if (!key.isEmpty() && !bypass.contains(key))
+                    bypass.append(key);
+            }
+            if (!hasMcam) {
+                if (const char *mcam = f.get("omavid:mcam"); mcam && *mcam) {
+                    entry.mcam = QString::fromUtf8(mcam);
+                    entry.mcamAngle = f.get_int("omavid:mcamAngle");
+                    hasMcam = true;
+                }
+            }
+            if (const char *flip = f.get("omavid:flip")) {
+                if (*flip == 'h')
+                    entry.flipH = true;
+                else if (*flip == 'v')
+                    entry.flipV = true;
+            }
+            if (const char *freeze = f.get("omavid:freeze"); freeze && *freeze)
+                entry.freeze = f.get_int("omavid:freeze");
+            if (const char *amap = f.get("omavid:audioMap"); amap && *amap)
+                entry.audioMap = QString::fromUtf8(amap);
+            if (f.get("omavid:normalize"))
+                entry.normalize = true;
+            if (f.get("omavid:blend"))
+                entry.blend = f.get_int("omavid:blend");
+            if (f.get("omavid:lens")) {
+                entry.lensK1 = f.get_double("av.k1");
+                entry.lensK2 = f.get_double("av.k2");
+                entry.lensCx = f.get_double("av.cx");
+                entry.lensCy = f.get_double("av.cy");
+            }
+            if (f.get("omavid:stab")) {
+                QVariantMap stab;
+                const QString results = QString::fromUtf8(f.get("results"));
+                stab.insert(QStringLiteral("results"), results);
+                stab.insert(QStringLiteral("shakiness"), f.get_int("shakiness"));
+                stab.insert(QStringLiteral("smoothing"), f.get_int("smoothing"));
+                stab.insert(QStringLiteral("missing"),
+                            results.isEmpty() || !QFileInfo::exists(results));
+                entry.stab = std::move(stab);
+            }
+            if (const char *style = f.get("omavid:mixStyle"); style && *style)
+                mixStyle = QString::fromUtf8(style);
+            if (const char *align = f.get("omavid:mixAlign"); align && *align) {
+                mixAlign = QString::fromUtf8(align);
+                mixExtA = f.get_int("omavid:mixExtA");
+                mixExtB = f.get_int("omavid:mixExtB");
+            }
+            if (!hasColor) {
+                if (const char *marker = f.get("omavid:color"); marker && *marker) {
+                    const QStringList parts = QString::fromUtf8(marker).split(QLatin1Char(' '));
+                    if (parts.size() == 3) {
+                        entry.colorB = parts.at(0).toDouble();
+                        entry.colorC = parts.at(1).toDouble();
+                        entry.colorS = parts.at(2).toDouble();
+                        hasColor = true;
+                    }
+                }
+            }
+            if (!hasGrade && f.get("omavid:grade")) {
+                const char *json = f.get("omavid:gradeJson");
+                QVariantMap g = GradeEngine::pinMaskModels(
+                    json && *json ? QJsonDocument::fromJson(json).object().toVariantMap() : QVariantMap());
+                if (!g.isEmpty())
+                    entry.grade = std::move(g);
+                const char *versions = f.get("omavid:gradeVersions");
+                if (versions && *versions)
+                    entry.gradeVersions = GradeEngine::pinVersionMaskModels(
+                        QJsonDocument::fromJson(versions).array().toVariantList());
+                entry.gradeVersion = f.get_int("omavid:gradeVersion");
+                hasGrade = true;
+            }
+            if (!hasCrop) {
+                if (const char *marker = f.get("omavid:crop"); marker && *marker) {
+                    const QStringList parts = QString::fromUtf8(marker).split(QLatin1Char(' '));
+                    // Four values before feather/invert existed; six since.
+                    if (parts.size() == 4 || parts.size() == 6) {
+                        entry.cropL = parts.at(0).toDouble();
+                        entry.cropR = parts.at(1).toDouble();
+                        entry.cropT = parts.at(2).toDouble();
+                        entry.cropB = parts.at(3).toDouble();
+                        entry.cropFeather = parts.size() >= 6 ? parts.at(4).toDouble() : 0.0;
+                        entry.cropInvert = parts.size() >= 6 && parts.at(5).toInt() != 0;
+                        hasCrop = true;
+                    }
+                }
+            }
+            if (!hasFrameBlend) {
+                if (const char *mode = f.get("omavid:frameBlend"); mode && *mode) {
+                    entry.frameBlend = QString::fromUtf8(mode).toInt();
+                    hasFrameBlend = true;
+                }
+            }
+            if (!hasAdjust && f.get_int("omavid:adjust")) {
                 entry.adjust = true;
                 entry.generator = QStringLiteral("adjust");
                 entry.name = QStringLiteral("Effect Layer");
-                break;
+                hasAdjust = true;
             }
-        }
+        });
     }
+
+    entry.editKeys = std::move(editKeys);
+    if (!bypass.isEmpty())
+        entry.bypass = std::move(bypass);
+    entry.mixStyle = std::move(mixStyle);
+    if (!mixAlign.isEmpty()) {
+        entry.mixExtA = mixExtA;
+        entry.mixExtB = mixExtB;
+    }
+    entry.mixAlign = std::move(mixAlign);
 }
 
 // Where the clip's material is: the path it was placed with, else what the
@@ -621,8 +453,6 @@ void appendClipEntries(edit::Playlist &playlist, int lane, double fps, QList<Cli
             });
         }
         entry.videoOnly = videoOnly;
-        readLevels(info, entry);
-        readTags(info, entry);
         // Recovery materializes nests under content-addressed filenames.
         // Keep the sequence identity independent of that temporary path.
         if (ProjectFile::isProject(path)) {
@@ -630,10 +460,7 @@ void appendClipEntries(edit::Playlist &playlist, int lane, double fps, QList<Cli
             const QString id = info->producer ? QString::fromUtf8(info->producer->get("omavid:nestId")) : QString();
             entry.nestId = id.isEmpty() ? QFileInfo(path).completeBaseName() : id;
         }
-        readLooks(info, entry);
-        readTransition(info, entry);
-        readColour(info, entry);
-        readGeometry(info, entry);
+        readCutAttributes(info, entry);
         pendingMixIn = 0;
         delete info;
         list->append(entry);
@@ -643,17 +470,6 @@ void appendClipEntries(edit::Playlist &playlist, int lane, double fps, QList<Cli
 }
 
 static bool pictureOfSilentSource(const QVariantMap &e);
-
-static double opacityOf(edit::Producer *cut) {
-    if (!cut)
-        return 1.0;
-    for (int i = 0; i < cut->filter_count(); ++i) {
-        std::unique_ptr<edit::Filter> f(cut->filter(i));
-        if (f && f->is_valid() && f->get("omavid:opacity"))
-            return f->get_double("omavid:opacity");
-    }
-    return 1.0;
-}
 
 namespace {
 
@@ -777,6 +593,11 @@ bool Timeline::clipListCurrent() const {
             || c.tracks[i].second.constData() != t.audioEntries.constData())
             return false;
     }
+    for (const auto &[path, existed] : c.stabFiles) {
+        const bool exists = !path.isEmpty() && QFileInfo::exists(path);
+        if (exists != existed)
+            return false;
+    }
     return true;
 }
 quint64 Timeline::clipListBuilds() { return clipListBuildCount.load(); }
@@ -803,7 +624,18 @@ QVariantList Timeline::clipEntries() const {
         return list;
     // Typed while they are built; maps from here on, for QML, undo and the file.
     QList<ClipEntry> built;
-    const auto flush = [&] { for (const ClipEntry &entry : std::as_const(built)) list.append(entry.toVariant()); built.clear(); };
+    m_clipList.stabFiles.clear();
+    const auto flush = [&] {
+        for (const ClipEntry &entry : std::as_const(built)) {
+            if (entry.stab) {
+                QString results = entry.stab->value(QStringLiteral("results")).toString();
+                const bool existed = !entry.stab->value(QStringLiteral("missing")).toBool();
+                m_clipList.stabFiles.emplace_back(std::move(results), existed);
+            }
+            list.append(entry.toVariant());
+        }
+        built.clear();
+    };
     appendClipEntries(*primary(), 0, fps(), &built);
     flush();
     for (int L = 0; L < laneTotal(); ++L) {
@@ -821,11 +653,8 @@ QVariantList Timeline::clipEntries() const {
     // nothing but this read has run, so the graph as it stands now is the
     // one the list describes.
     m_clipList.graph = edit::revision();
-    // One thing in an entry is not in the graph: a stabilised clip says
-    // whether its analysis file is still on disk. A list holding one is
-    // built afresh every time.
-    m_clipList.valid = std::none_of(list.cbegin(), list.cend(), [](const QVariant &v) {
-        return v.toMap().contains(ClipKey::stab);
-    });
+    // Stabilised clips' analysis-file existence is tracked in stabFiles and
+    // re-checked on cache hit, keeping the cache valid while disk state matches.
+    m_clipList.valid = true;
     return list;
 }

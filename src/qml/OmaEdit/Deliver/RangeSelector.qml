@@ -80,6 +80,7 @@ Item {
             height: 20
             visible: root.duration > 0
             activeFocusOnTab: true
+            readonly property bool keyboardConsumesKeys: true
             Accessible.role: Accessible.Slider
             Accessible.name: isIn ? qsTr("Render range start") : qsTr("Render range end")
             Accessible.description: root.tc(frame)

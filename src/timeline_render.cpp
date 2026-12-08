@@ -175,6 +175,7 @@ MediaPlayer::Decoded Timeline::decodeAt(int position, bool withAudio,
         return MediaPlayer::Decoded();
     if (withImage && engineRendering()) {
         MediaPlayer::Decoded out;
+        const int pos = qBound(0, position, frameCount() - 1);
         if(m_renderer->managed() && m_shownAs.isValid()) {
             // For a viewer and nothing else: the display made on the engine.
             const QVariantMap display=m_shownAs.toMap();
@@ -183,33 +184,47 @@ MediaPlayer::Decoded Timeline::decodeAt(int position, bool withAudio,
                 ColourPipeline::spaceName(display.value(QStringLiteral("gamut"),QStringLiteral("srgb")).toString(),
                                           display.value(QStringLiteral("gamma"),QStringLiteral("srgb")).toString()),
                 display.value(QStringLiteral("view"),QStringLiteral("Standard")).toString(),&why);
-            if(program && m_scopesAs.isValid()) {
-                // And its scopes counted beside it, through the project's output transform.
-                const QVariantMap options=m_scopesAs.toMap();
-                const QString space=options.value(QStringLiteral("outputSpace")).toString();
-                render::TimelineRenderer::ScopeCount scopes;
-                scopes.layout=Scopes::layout(options,200);
-                if(space!=QLatin1String("oma_interchange"))
-                    scopes.program=ColourPipeline::engineProgram(QStringLiteral("oma_interchange"),space,{},&why);
-                if(scopes.program || space==QLatin1String("oma_interchange"))
-                    out.image=m_renderer->shown(qBound(0,position,frameCount()-1),std::move(program),
-                                                QSize(m_profile->width(),m_profile->height()),&why,&scopes);
-                if(!out.image.isNull())
-                    ScopeProcessing::attach(out.image,{options,std::make_shared<const std::vector<quint32>>(std::move(scopes.cells))});
-            } else if(program)out.image=m_renderer->shown(qBound(0,position,frameCount()-1),std::move(program),
-                                                   QSize(m_profile->width(),m_profile->height()),&why);
+            const auto drawShown=[&] {
+                if(program && m_scopesAs.isValid()) {
+                    // And its scopes counted beside it, through the project's output transform.
+                    const QVariantMap options=m_scopesAs.toMap();
+                    const QString space=options.value(QStringLiteral("outputSpace")).toString();
+                    render::TimelineRenderer::ScopeCount scopes;
+                    scopes.layout=Scopes::layout(options,200);
+                    if(space!=QLatin1String("oma_interchange"))
+                        scopes.program=ColourPipeline::engineProgram(QStringLiteral("oma_interchange"),space,{},&why);
+                    if(scopes.program || space==QLatin1String("oma_interchange"))
+                        out.image=m_renderer->shown(pos,program,
+                                                    QSize(m_profile->width(),m_profile->height()),&why,&scopes);
+                    if(!out.image.isNull())
+                        ScopeProcessing::attach(out.image,{options,std::make_shared<const std::vector<quint32>>(std::move(scopes.cells))});
+                } else if(program) {
+                    out.image=m_renderer->shown(pos,program,
+                                                QSize(m_profile->width(),m_profile->height()),&why);
+                }
+            };
+            drawShown();
+            // Lost on this very frame: drawn again on the engine that replaces it.
+            if(out.image.isNull() && m_engine && m_engine->lost() && engineRendering() && m_renderer->managed()) {
+                why.clear();
+                drawShown();
+            }
         }
         if(!out.image.isNull()) {
             // Shown: there is no working frame to go with it.
         } else if(m_renderer->managed()) {
             // Colour-managed: the working frame, as the colour-managed renderer gives it.
-            out.working=m_renderer->working(qBound(0,position,frameCount()-1),&out.error);
+            out.working=m_renderer->working(pos,&out.error);
+            if(out.working.isNull() && m_engine && m_engine->lost() && engineRendering() && m_renderer->managed()) {
+                out.error.clear();
+                out.working=m_renderer->working(pos,&out.error);
+            }
             out.image=out.working.taggedImage();
             // Drawn small for a viewer: what it stands for.
             if(!out.image.isNull() && out.image.width()!=m_profile->width())
                 out.image.setText(QStringLiteral("omaedit.fullSize"),QStringLiteral("%1x%2").arg(m_profile->width()).arg(m_profile->height()));
         } else {
-            out.image=renderEngineAt(qBound(0,position,frameCount()-1),&out.error);
+            out.image=renderEngineAt(pos,&out.error);
         }
         if(withAudio)out.audio=audioAt(position,frequency,channels);
         return out;
@@ -239,7 +254,12 @@ MediaPlayer::Decoded Timeline::decodeBefore(int position) {
         return MediaPlayer::Decoded();
     if(engineRendering()) {
         MediaPlayer::Decoded out;
-        out.working=m_renderer->working(qBound(0,position,frameCount()-1),&out.error,render::TimelineRenderer::Mode::Before);
+        const int pos=qBound(0,position,frameCount()-1);
+        out.working=m_renderer->working(pos,&out.error,render::TimelineRenderer::Mode::Before);
+        if(out.working.isNull() && m_engine && m_engine->lost() && engineRendering()) {
+            out.error.clear();
+            out.working=m_renderer->working(pos,&out.error,render::TimelineRenderer::Mode::Before);
+        }
         out.image=out.working.taggedImage();return out;
     }
     if(linearRendering()) {

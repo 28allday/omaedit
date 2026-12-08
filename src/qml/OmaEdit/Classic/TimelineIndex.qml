@@ -130,7 +130,7 @@ Item {
                 quiet: true
                 implicitHeight: 26
                 highlighted: indexPanel.categoriesTab
-                onClicked: indexPanel.categoriesTab = true
+                onClicked: { indexPanel.tagsTab = false; indexPanel.categoriesTab = true }
             }
         }
 
@@ -322,7 +322,7 @@ Item {
                 visible: indexList.count === 0
                 anchors.centerIn: parent
                 text: indexPanel.tagsTab
-                      ? "No markers" : "No clips"
+                      ? qsTr("No markers") : qsTr("No clips")
                 color: win.textColor
                 opacity: 0.3
                 font.pixelSize: 12
@@ -330,7 +330,7 @@ Item {
         }
 
         Row { // kind filters along the bottom
-            visible: !indexPanel.tagsTab
+            visible: !indexPanel.tagsTab && !indexPanel.categoriesTab
             spacing: 4
             Repeater {
                 model: [{ key: "all", label: qsTr("All") },

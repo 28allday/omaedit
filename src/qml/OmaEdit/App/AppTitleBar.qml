@@ -209,6 +209,7 @@ Rectangle {
         }
         IconButton {
             objectName: "titlePreferences"
+            commandId: "app.preferences"
             iconName: "settings"; text: qsTr("Settings")
             enabled: root.settingsAvailable
             anchors.verticalCenter: parent.verticalCenter

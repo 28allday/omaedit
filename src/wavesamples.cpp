@@ -13,6 +13,7 @@
 namespace {
 struct Kept {
     QString id;
+    QString mark;
     std::shared_ptr<AudioSampleSource::Reader> reader;
     std::shared_ptr<sound::Mixer> mixer;
 };
@@ -20,11 +21,17 @@ QMutex keptMutex;
 QList<Kept> kept;
 
 std::shared_ptr<WaveformItem::Window> readSamples(const QString &id, const WavePeaks::Recipe &recipe, qint64 first, int count, int rate, int channels) {
+    const QString mark = WavePeaks::Store::instance()->mark(id);
     Kept mine;
     {
         QMutexLocker lock(&keptMutex);
         for (int i = 0; i < kept.size(); ++i)
-            if (kept.at(i).id == id) { mine = kept.takeAt(i); break; }
+            if (kept.at(i).id == id) {
+                Kept candidate = kept.takeAt(i);
+                if (!mark.isEmpty() && candidate.mark == mark)
+                    mine = std::move(candidate);
+                break;
+            }
     }
     QString error;
     auto window = std::make_shared<WaveformItem::Window>();
@@ -48,6 +55,7 @@ std::shared_ptr<WaveformItem::Window> readSamples(const QString &id, const WaveP
     }
     if (mine.reader || mine.mixer) {
         mine.id = id;
+        mine.mark = mark;
         QMutexLocker lock(&keptMutex);
         kept.append(mine);
         while (kept.size() > 2) kept.removeFirst();

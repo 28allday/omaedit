@@ -141,7 +141,7 @@ ModalDialog {
                     spacing: Theme.s2
                     Text { width: 100; text: qsTr("Frame %1").arg(parent.point.frame); color: Theme.textSecondary; anchors.verticalCenter: parent.verticalCenter }
                     C.TextField { width: 100; C.ToolTip.text: qsTr("Value at this point, in dB for volume or -1 to 1 for pan"); C.ToolTip.visible: hovered && !activeFocus; C.ToolTip.delay: 450; hoverEnabled: true; text: Number(parent.point.value).toFixed(2); onEditingFinished: {var next=root.keys.map(function(k){return Object.assign({},k)});var value=Number(text);if(isFinite(value)&&next[parent.index]){next[parent.index].value=Math.max(root.low,Math.min(root.high,value));root.saveKeys(next)}} }
-                    ComboField { width: 160; tip: qsTr("Shape of the curve leaving this point"); model: [qsTr("Linear"),qsTr("Smooth"),qsTr("Hold")]; currentIndex: Math.max(0,["linear","smooth","hold"].indexOf(parent.point.interpolation)); onActivated: function(i){var next=root.keys.map(function(k){return Object.assign({},k)});next[parent.index].interpolation=["linear","smooth","hold"][i];root.saveKeys(next)} }
+                    ComboField { width: 160; tip: qsTr("Shape of the curve leaving this point"); model: [qsTr("Linear"),qsTr("Smooth"),qsTr("Hold")]; currentIndex: Math.max(0,["linear","smooth","hold"].indexOf(parent.point.interpolation)); onActivated: function(i){var next=root.keys.map(function(k){return Object.assign({},k)});if(next[parent.index]){next[parent.index].interpolation=["linear","smooth","hold"][i];root.saveKeys(next)}} }
                     ToolButton { text: qsTr("Remove"); showLabel: true; onClicked: {var next=root.keys.slice();next.splice(parent.index,1);root.saveKeys(next)} }
                 }
             }
@@ -177,10 +177,30 @@ ModalDialog {
             Repeater {
                 model: root.buses.length
                 delegate: Row {
+                    id: busRow
                     required property int index
+                    readonly property var bus: root.buses[index]
                     width: parent.width; spacing: Theme.s2
-                    C.TextField { width: 230; C.ToolTip.text: qsTr("Rename this bus; strips and sends follow the new name"); C.ToolTip.visible: hovered && !activeFocus; C.ToolTip.delay: 450; hoverEnabled: true; text: root.buses[parent.index].name; onEditingFinished: {var next=root.buses.map(function(b){return Object.assign({},b)});next[parent.index].name=text.trim();root.busesEdited(next)} }
-                    ToolButton { text: qsTr("Remove bus"); showLabel: true; onClicked: {var next=root.buses.slice();next.splice(parent.index,1);root.busesEdited(next)} }
+                    C.TextField {
+                        width: 230
+                        C.ToolTip.text: qsTr("Rename this bus; strips and sends follow the new name")
+                        C.ToolTip.visible: hovered && !activeFocus; C.ToolTip.delay: 450; hoverEnabled: true
+                        text: busRow.bus ? busRow.bus.name : ""
+                        onEditingFinished: {
+                            if (!busRow.bus) return
+                            var next = root.buses.map(function(b) { return Object.assign({}, b) })
+                            if (busRow.index < next.length) { next[busRow.index].name = text.trim(); root.busesEdited(next) }
+                        }
+                    }
+                    ToolButton {
+                        text: qsTr("Remove bus"); showLabel: true
+                        onClicked: {
+                            if (busRow.index >= root.buses.length) return
+                            var next = root.buses.slice()
+                            next.splice(busRow.index, 1)
+                            root.busesEdited(next)
+                        }
+                    }
                 }
             }
             Text { width: parent.width; wrapMode: Text.WordWrap; text: qsTr("Route tracks and sends into buses. Used buses must be disconnected before removal; feedback loops are refused."); color: Theme.textSecondary }
@@ -193,9 +213,9 @@ ModalDialog {
             ToolButton { objectName: "audioClipTiming"; text: qsTr("Sound timing…"); showLabel: true; tip: qsTr("Set position, source in and duration in samples or milliseconds"); onClicked: root.timingRequested() }
             Row {
                 spacing: Theme.s2
-                C.TextField { id: rate; width: 120; C.ToolTip.text: qsTr("Playback speed as a percentage, 5 to 2000, with pitch kept"); C.ToolTip.visible: hovered && !activeFocus; C.ToolTip.delay: 450; hoverEnabled: true; text: root.selectedClip ? String(Math.abs(root.selectedClip.speed || 1)*100) : "100"; validator: DoubleValidator { bottom: 5; top: 2000 } }
-                ToolButton { text: qsTr("Set speed %"); showLabel: true; onClicked: root.speedRequested(Number(rate.text)/100 * (root.selectedClip && root.selectedClip.speed<0?-1:1)) }
-                ToolButton { text: qsTr("Reverse"); showLabel: true; onClicked: root.speedRequested(-(root.selectedClip.speed || 1)) }
+                C.TextField { id: rate; width: 120; C.ToolTip.text: qsTr("Playback speed as a percentage, 5 to 2000, with pitch kept"); C.ToolTip.visible: hovered && !activeFocus; C.ToolTip.delay: 450; hoverEnabled: true; text: root.selectedClip ? String(Math.abs(root.selectedClip.speed || 1)*100) : "100"; validator: DoubleValidator { bottom: 5; top: 2000; locale: "C" } }
+                ToolButton { text: qsTr("Set speed %"); showLabel: true; enabled: rate.acceptableInput; onClicked: { const v = Number(rate.text); if (rate.acceptableInput && isFinite(v) && v > 0) root.speedRequested(v / 100 * (root.selectedClip && root.selectedClip.speed < 0 ? -1 : 1)) } }
+                ToolButton { text: qsTr("Reverse"); showLabel: true; onClicked: if (root.selectedClip) root.speedRequested(-(root.selectedClip.speed || 1)) }
             }
             ComboField { width: parent.width; caption: qsTr("Fade curve"); tip: qsTr("Shape of the ramps at the clip's fade in and fade out"); model: [qsTr("Logarithmic"),qsTr("Linear"),qsTr("Equal power"),qsTr("Smooth")]; currentIndex: Math.max(0,["log","linear","equalPower","smooth"].indexOf(root.selectedClip ? root.selectedClip.audioCurve || "log" : "log")); onActivated: function(i){root.fadeCurveRequested(["log","linear","equalPower","smooth"][i])} }
             Row {

@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "mediarefs.h"
 #include "playerworker.h"
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -274,7 +275,38 @@ void Backend::syncFeedback() {
 }
 void Backend::refreshMediaHealth() {
   int total = 0, wanted = 0, ready = 0, offline = 0, missingAttached = 0;
-  QSet<QString> seen;
+  QSet<QString> seen, proxyPaths;
+  QHash<QString, bool> libraryOffline;
+  for (const auto &v : m_library) {
+    const auto entry = v.toMap();
+    const QString path = entry.value(QStringLiteral("path")).toString();
+    const QString proxyPath = entry.value(QStringLiteral("proxyPath")).toString();
+    if (!proxyPath.isEmpty())
+      proxyPaths.insert(proxyPath);
+    if (!path.isEmpty() && !entry.value(QStringLiteral("multicam")).toBool())
+      libraryOffline.insert(path, entry.value(QStringLiteral("offline")).toBool());
+  }
+  const auto cachedAvailable = [&](const QString &path, const QVariantMap &entry, bool *known) {
+    const auto facts = m_lastMediaSources.value(path).toMap();
+    if (facts.contains(QStringLiteral("originalAvailable"))) {
+      if (known) *known = true;
+      return facts.value(QStringLiteral("originalAvailable")).toBool();
+    }
+    if (const auto it = m_mediaAvailability.constFind(path); it != m_mediaAvailability.constEnd()) {
+      if (known) *known = true;
+      return *it;
+    }
+    if (const auto it = libraryOffline.constFind(path); it != libraryOffline.constEnd()) {
+      if (known) *known = true;
+      return !*it;
+    }
+    if (entry.contains(QStringLiteral("offline"))) {
+      if (known) *known = true;
+      return !entry.value(QStringLiteral("offline")).toBool();
+    }
+    if (known) *known = false;
+    return true;
+  };
   QVariantList sources = m_library;
   sources.append(m_timeline);
   sources.append(m_connected);
@@ -287,14 +319,9 @@ void Backend::refreshMediaHealth() {
     seen.insert(path);
     ++total;
     const auto facts = m_lastMediaSources.value(path).toMap();
-    // The fallback stat only runs when the media sources have not reported.
-    const bool available = facts.contains("originalAvailable")
-                               ? facts.value("originalAvailable").toBool()
-                               : QFileInfo::exists(path);
+    const bool available = cachedAvailable(path, entry, nullptr);
     const bool proxy =
         facts.value("proxyAvailable", entry.value("proxy")).toBool();
-    if (!available)
-      ++offline;
     if (!entry.value("proxyPath").toString().isEmpty() && !proxy)
       ++missingAttached;
     // "Proxy preferred" asks for a proxy only where one is attached: a clip
@@ -312,7 +339,20 @@ void Backend::refreshMediaHealth() {
         ++ready;
     }
   }
-  offline = missingMediaEntries().size();
+  bool needsAsyncCheck = false;
+  const QSet<QString> referenced = MediaRefs::paths(
+      QVariantList{QVariant(m_library), QVariant(m_timeline), QVariant(m_connected), QVariant(m_sequences)});
+  for (const QString &path : referenced) {
+    if (!QFileInfo(path).isAbsolute() || proxyPaths.contains(path))
+      continue;
+    bool known = false;
+    if (!cachedAvailable(path, {}, &known))
+      ++offline;
+    if (!known)
+      needsAsyncCheck = true;
+  }
+  if (needsAsyncCheck && !m_mediaStatusPending)
+    refreshMediaStatus();
   QString label = m_linearPlayback ? tr("Originals · OCIO")
                   : total == 0 && m_timeline.isEmpty() && m_connected.isEmpty()
                       ? tr("No media")

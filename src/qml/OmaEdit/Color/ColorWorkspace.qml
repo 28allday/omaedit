@@ -259,25 +259,50 @@ Item {
     function evaluateNode(raw) {
         if (!raw) return ({})
         if (!raw.keyframes || Object.keys(raw.keyframes).length === 0) return raw
-        var n = JSON.parse(JSON.stringify(raw))
-        for (var key in n.keyframes) {
-            var list = n.keyframes[key].slice().sort(function(a,b) { return a.frame-b.frame })
-            if (!list.length) continue
+        var n = Object.assign({}, raw)
+        var clonedGroups = {}
+        for (var key in raw.keyframes) {
+            var src = raw.keyframes[key]
+            if (!src || !src.length) continue
+            var list = src.slice().sort(function(a,b) { return a.frame-b.frame })
             var a = list[0], b = list[list.length-1]
             for (var j=0; j<list.length; ++j) { if (list[j].frame <= clipFrame) a=list[j]; if (list[j].frame >= clipFrame) { b=list[j]; break } }
             var t = b.frame === a.frame || a.interpolation === "hold" ? 0 : Math.max(0,Math.min(1,(clipFrame-a.frame)/(b.frame-a.frame)))
             if (a.interpolation === "smooth") t=t*t*(3-2*t)
             var val=a.value+(b.value-a.value)*t, path=key.split(".")
             if (["window", "qualifier", "hdr", "lut", "opacity", "keyGain"].indexOf(path[0]) < 0) path.unshift("primaries")
-            // Untouched HDR zones are sparse; a keyed wheel still needs its
-            // four channels, rather than a map with a property named "y".
-            if (path[0] === "hdr" && path.length === 3) {
-                if (!n.hdr) n.hdr = {}
-                if (!Array.isArray(n.hdr[path[1]])) n.hdr[path[1]] = [0, 0, 0, 0]
+            if (path.length === 1) {
+                n[path[0]] = val
+                continue
             }
-            var target=n
-            for (var k=0;k<path.length-1;++k) { if (!target[path[k]]) target[path[k]]={}; target=target[path[k]] }
-            target[Array.isArray(target) ? "yrgb".indexOf(path[path.length-1]) : path[path.length-1]]=val
+            var g = path[0]
+            if (!clonedGroups[g]) {
+                n[g] = raw[g] ? Object.assign({}, raw[g]) : ({})
+                clonedGroups[g] = {}
+            }
+            if (path.length === 2) {
+                n[g][path[1]] = val
+            } else {
+                var sub = path[1]
+                if (!clonedGroups[g][sub]) {
+                    var orig = n[g][sub]
+                    if (Array.isArray(orig) || (orig && typeof orig !== "string" && typeof orig.length === "number"))
+                        n[g][sub] = Array.prototype.slice.call(orig)
+                    else if (g === "hdr" && path.length === 3)
+                        n[g][sub] = [0, 0, 0, 0]
+                    else if (orig && typeof orig === "object")
+                        n[g][sub] = Object.assign({}, orig)
+                    else
+                        n[g][sub] = ({})
+                    clonedGroups[g][sub] = true
+                }
+                var target = n[g][sub]
+                for (var k = 2; k < path.length - 1; ++k) {
+                    target[path[k]] = target[path[k]] ? Object.assign({}, target[path[k]]) : ({})
+                    target = target[path[k]]
+                }
+                target[Array.isArray(target) ? "yrgb".indexOf(path[path.length - 1]) : path[path.length - 1]] = val
+            }
         }
         return n
     }
@@ -386,6 +411,7 @@ Item {
         list[i] = fresh
         putNodes(list)
     }
+    onSequenceIndexChanged: selection = []
     onCurrentNodeChanged: currentWindow = 0
     readonly property string editingClip: sequenceIndex + ":" + (gradeClip.track || 0) + ":" + (gradeClip.index || 0) + ":" + (gradeClip.path || "")
     onEditingClipChanged: { editPath=[];currentNode=0 }
@@ -593,7 +619,7 @@ Item {
                         pathLabel: root.editPath.length ? qsTr("Nested (%1)").arg(root.editPath.length) : ""
                         onLeaveRequested: root.leaveCompound()
                         onEditCompoundRequested: root.enterCompound()
-                        onMaskRequested: tabs.openAiMask()
+                        onMaskRequested: gradingTabs.openAiMask()
                         onSharingRequested: sharingDialog.open()
                         onSettingsRequested: routingDialog.open()
                         onOutputRequested: function(id) { var g=root.copyGrade();g.outputNode=id;root.emitGrade(g,true) }
@@ -713,9 +739,9 @@ Item {
             controller: layout; panelId: "grading"; title: qsTr("Grading")
             // Its share of the page, and never less than its clips and tools
             // need to show whole while the panels above keep their own least.
-            readonly property real fitHeight: Theme.hControl + Theme.s1 + Theme.hairline + strip.height + tabs.fitHeight
+            readonly property real fitHeight: Theme.hControl + Theme.s1 + Theme.hairline + strip.height + gradingTabs.fitHeight
             C.SplitView.preferredHeight: Math.max(rows.height * rows.bottomSplit,
-                                                  Math.min(fitHeight, Math.max(rows.height * 0.46, fitHeight - tabs.fitHeight + tabs.leastHeight), rows.height - columns.C.SplitView.minimumHeight - Theme.s1))
+                                                  Math.min(fitHeight, Math.max(rows.height * 0.46, fitHeight - gradingTabs.fitHeight + gradingTabs.leastHeight), rows.height - columns.C.SplitView.minimumHeight - Theme.s1))
             C.SplitView.minimumHeight: rows.compact ? Math.min(306 - (Theme.densityScale - 1) * 160, rows.height * 0.48) : 260
             onHeightChanged: if (C.SplitView.view && C.SplitView.view.resizing) rows.bottomSplit = height / rows.height
             Column {
@@ -739,11 +765,12 @@ Item {
                     onSelectionEdited: function (s) { root.selection = s }
                 }
                 GradingTabs {
-                    id: tabs
+                    id: gradingTabs
                     objectName: "gradingTabs"
                     lean: root.lean
                     qualifierOpen: root.qualifierOpen
-                    onQualifierOpenChanged: root.qualifierOpen = qualifierOpen
+                    onQualifierOpenToggled: function (open) { root.qualifierOpen = open }
+                    onQualifierOpenChanged: { if (root.qualifierOpen !== qualifierOpen) root.qualifierOpen = qualifierOpen; gradingTabs.qualifierOpen = Qt.binding(function () { return root.qualifierOpen }) }
                     width: parent.width
                     height: bottomArea.height - strip.height
                     enabled: root.versionsEditable
@@ -753,7 +780,8 @@ Item {
                     onWindowEdited: function(w, index) { root.putWindow(w, index) }
                     luts: root.luts
                     currentWindow: root.currentWindow
-                    onCurrentWindowChanged: root.currentWindow = currentWindow
+                    onCurrentWindowRequested: function (index) { root.currentWindow = index }
+                    onCurrentWindowChanged: { if (root.currentWindow !== currentWindow) root.currentWindow = currentWindow; gradingTabs.currentWindow = Qt.binding(function () { return root.currentWindow }) }
                     lutEditable: root.versionsEditable
                     onLutBrowseRequested: root.browseLuts()
                     bypass: root.hasClip && root.gradeClip.bypass === true
@@ -765,7 +793,8 @@ Item {
                     showOverlay: root.showOverlay
                     trackJob: root.hasClip && root.trackJob.track === root.gradeClip.track && root.trackJob.index === root.gradeClip.index && root.trackJob.node === root.topNodeIndex ? root.trackJob : ({})
                     tab: root.gradeTab
-                    onTabChanged: root.gradeTab = tab
+                    onTabRequested: function (index) { root.gradeTab = index }
+                    onTabChanged: { if (root.gradeTab !== tab) root.gradeTab = tab; gradingTabs.tab = Qt.binding(function () { return root.gradeTab }) }
                     onNodeEdited: function (n) { if (root.hasClip) root.putNode(root.nodeIndex, n) }
                     onCommitted: root.commitDraft()
                     onKeyToggled: function (k) { root.toggleKey(k) }
@@ -799,7 +828,7 @@ Item {
         root.scopeOptionsEdited({ intensity: root.scopeIntensity, channels: root.scopeChannels, clamp: root.scopeClamp, graticule: root.scopeGraticule, scale: root.scopeScale, bitDepth: root.scopeBitDepth })
     }
     // A colour sampled from the viewer lands on the qualifier.
-    function pickedColor(hex, mode) { tabs.pickedColor(hex, mode) }
+    function pickedColor(hex, mode) { gradingTabs.pickedColor(hex, mode) }
     readonly property bool scopesRunning: visible && scopes.visible && !scopesPaused
     onScopesRunningChanged: scopesActiveEdited(scopesRunning)
     onVisibleChanged: if (!visible) lutBrowser.close()

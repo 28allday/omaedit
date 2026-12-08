@@ -26,13 +26,20 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 #include <unistd.h>
 
 #include <QByteArray>
+#include <QCryptographicHash>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QString>
 
 #include "engine.h"
 #include "glsl.h"
@@ -60,6 +67,38 @@ struct Probed {
         if (probe) probe(stage, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
     }
 };
+
+// Calibrated readback mode shared across engines targeting the same GPU UUID.
+std::mutex &readbackModeMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+std::unordered_map<std::string, int> &sharedReadbackModes() {
+    static std::unordered_map<std::string, int> modes;
+    return modes;
+}
+int lookupReadbackMode(const std::string &uuid) {
+    if (uuid.empty()) return -1;
+    std::lock_guard<std::mutex> lock(readbackModeMutex());
+    const auto it = sharedReadbackModes().find(uuid);
+    return it != sharedReadbackModes().end() ? it->second : -1;
+}
+void storeReadbackMode(const std::string &uuid, int mode) {
+    if (uuid.empty() || (mode != 0 && mode != 1)) return;
+    std::lock_guard<std::mutex> lock(readbackModeMutex());
+    sharedReadbackModes()[uuid] = mode;
+}
+std::string deviceUuidOf(VkPhysicalDevice device) {
+    VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props.pNext = &ids;
+    vkGetPhysicalDeviceProperties2(device, &props);
+    std::string out;
+    out.reserve(VK_UUID_SIZE * 2);
+    static const char hex[] = "0123456789abcdef";
+    for (uint8_t b : ids.deviceUUID) { out += hex[b >> 4]; out += hex[b & 15]; }
+    return out;
+}
 
 constexpr uint32_t fourcc(char a, char b, char c, char d) {
     return uint32_t(a) | (uint32_t(b) << 8) | (uint32_t(c) << 16) | (uint32_t(d) << 24);
@@ -160,6 +199,7 @@ struct Source {
         std::vector<Image> regs;    // a grade plan's pictures
         std::vector<Step> people;   // its People operations', each a RemoveBackground of its own
         std::vector<std::pair<std::shared_ptr<const std::vector<float>>, Image>> tables;  // its numbers, uploaded
+        std::vector<std::pair<std::shared_ptr<const FilterImage>, Image>> mattes;       // external mattes, uploaded
         const void *auxOf = nullptr;
         std::deque<std::pair<Image, double>> held;
         std::vector<Image> spare;
@@ -314,6 +354,8 @@ public:
     bool readLinear(int source, FrameF &out) override;
     bool readLinearInto(int source, const std::function<float *(int, int)> &target) override;
     bool countScopes(int source, const ColourProgram *program, const ScopeLayout &layout, std::vector<uint32_t> &cells) override;
+    bool recordCountScopes(int source, const ColourProgram *program, const ScopeLayout &layout) override;
+    bool harvestScopes(const ScopeLayout &layout, std::vector<uint32_t> &cells) override;
     // The picture's floats into m_linearHost, waited for; its size, or 0×0.
     std::pair<int, int> linearToHost(int source);
     bool readOutput(const OutputColour &colour, YuvFrame &out, int width, int height) override;
@@ -343,8 +385,8 @@ private:
     void unlockQueue();
     // Timeline semaphores the next submission waits for and signals (frames
     // handed to FFmpeg's encoders).
-    std::vector<VkSemaphore> m_waitSems, m_signalSems;
-    std::vector<uint64_t> m_waitValues, m_signalValues;
+    std::vector<VkSemaphore> m_waitSems, m_signalSems, m_inFlightSignalSems;
+    std::vector<uint64_t> m_waitValues, m_signalValues, m_inFlightSignalValues;
     std::vector<VkPipelineStageFlags> m_waitStages;
     bool submitRecorded();  // ends m_cmd and submits it with m_fence and the semaphores
     AVBufferRef *m_ffDevice = nullptr;
@@ -387,9 +429,12 @@ private:
     bool createPipelines(std::string *failure);
     bool ensureNetworkPipeline();
     bool m_nnTried = false;
-    bool createPipeline(Pipeline &p, const char *spv, const std::vector<VkDescriptorType> &types, uint32_t pushSize, std::string *failure);
+    bool createPipeline(Pipeline &p, const char *spv, const std::vector<VkDescriptorType> &types, uint32_t pushSize,
+                        std::string *failure, VkPipelineCache cache = VK_NULL_HANDLE);
     bool createPipeline(Pipeline &p, const char *spv, VkDescriptorType binding1, uint32_t pushSize,
                         std::string *failure, bool secondSampler = false);
+    void initPipelineCache();
+    void savePipelineCache();
     void shutdown();
 
     // Resources
@@ -460,7 +505,7 @@ private:
     std::vector<VkDescriptorPool> m_extraPools;
     size_t m_extraUsed = 0;
     VkDescriptorPool makeDescriptorPool();
-    void hostReadBarrier();
+    void hostReadBarrier(bool compute = false);
     std::vector<Image> m_doomed;  // given up while lost; destroyed in the destructor
     std::vector<Buffer> m_doomedBuffers;
     bool waitForWork();  // waits for what was submitted; false, and lost, when it never finishes
@@ -474,6 +519,12 @@ private:
     bool m_lost = false;
     std::string m_deviceName;
     std::string m_renderNode;
+    std::string m_deviceUuid;
+    VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
+    QString m_pipelineCachePath;
+    QByteArray m_pipelineCacheSeed;
+    QByteArray m_pipelineCacheLoadedSha;
+    std::atomic<bool> m_pipelineCacheDirty{false};
 
     Pipeline m_transition, m_convert, m_composite, m_yuv, m_preview, m_yuvIn, m_denoise, m_deinterlace, m_filter, m_linearOut, m_nn;
     // RemoveBackground's network: its weights, uploaded the first time.
@@ -497,7 +548,7 @@ private:
     Buffer m_gpuPacked;   // a decoder's GPU picture, packed as an upload would be
     Pipeline m_grade;     // grade.comp: a grade plan's operations
     Image m_noPicture, m_noTable;  // bound where an operation has no picture or table
-    bool createGradePipeline(std::string *failure);
+    bool createGradePipeline(std::string *failure, VkPipelineCache cache = VK_NULL_HANDLE);
     bool runPlan(Source::Step &st, const GradePlan &plan, const Image &input);
     void releaseStep(Source::Step &st);
     std::vector<Pipeline> m_effects;  // one per Effect, in effects.def's order
@@ -525,6 +576,10 @@ private:
     bool m_scopePlainTried = false;
     bool m_float64 = false;
     Buffer m_scopeDevice, m_scopeHost;
+    std::vector<VkBufferCopy> m_pendingScopeCounted;
+    uint32_t m_pendingScopePixels = 0;
+    size_t m_pendingScopeCells = 0;
+    bool m_scopePending = false;
     bool buildScopePipeline(const ColourProgram *program, const ProgramPipe *with, Pipeline &p);
     void destroyPipeline(Pipeline &p);
     std::unordered_map<std::string, ProgramPipe> m_programs;
@@ -590,6 +645,8 @@ bool VkEngine::adopt(AVBufferRef *shared, std::string *failure) {
     vkGetPhysicalDeviceProperties(m_physical, &props);
     m_deviceName = props.deviceName;
     m_renderNode = renderNodeOf(m_physical);
+    m_deviceUuid = deviceUuidOf(m_physical);
+    m_readbackMode = lookupReadbackMode(m_deviceUuid);
     vkGetPhysicalDeviceMemoryProperties(m_physical, &m_memProps);
     return true;
 }
@@ -731,6 +788,8 @@ bool VkEngine::pickDevice(int index, std::string *failure) {
     vkGetPhysicalDeviceProperties(m_physical, &props);
     m_deviceName = props.deviceName;
     m_renderNode = renderNodeOf(m_physical);
+    m_deviceUuid = deviceUuidOf(m_physical);
+    m_readbackMode = lookupReadbackMode(m_deviceUuid);
     vkGetPhysicalDeviceMemoryProperties(m_physical, &m_memProps);
     return true;
 }
@@ -902,7 +961,56 @@ bool VkEngine::createDevice(std::string *failure) {
         if (failure) *failure = "sampler";
         return false;
     }
+    initPipelineCache();
     return true;
+}
+
+void VkEngine::initPipelineCache() {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(m_physical, &props);
+    std::string uuid;
+    uuid.reserve(VK_UUID_SIZE * 2);
+    static const char hex[] = "0123456789abcdef";
+    for (uint8_t b : props.pipelineCacheUUID) { uuid += hex[b >> 4]; uuid += hex[b & 15]; }
+    QString base = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (base.isEmpty()) base = QDir::tempPath() + QStringLiteral("/omaedit-cache");
+    m_pipelineCachePath = base + QStringLiteral("/vk-pipelines/") +
+                          QString::asprintf("vk-pipeline-cache-%04x-%04x-%s.bin", props.vendorID, props.deviceID, uuid.c_str());
+    QFile in(m_pipelineCachePath);
+    if (in.open(QIODevice::ReadOnly) && in.size() > 0 && in.size() <= (64 << 20)) {
+        m_pipelineCacheSeed = in.readAll();
+        if (!m_pipelineCacheSeed.isEmpty())
+            m_pipelineCacheLoadedSha = QCryptographicHash::hash(m_pipelineCacheSeed, QCryptographicHash::Sha256);
+    }
+    VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    pcci.initialDataSize = size_t(m_pipelineCacheSeed.size());
+    pcci.pInitialData = m_pipelineCacheSeed.isEmpty() ? nullptr : m_pipelineCacheSeed.constData();
+    if (vkCreatePipelineCache(m_device, &pcci, nullptr, &m_pipelineCache) != VK_SUCCESS) {
+        m_pipelineCacheSeed.clear();
+        m_pipelineCacheLoadedSha.clear();
+        pcci.initialDataSize = 0;
+        pcci.pInitialData = nullptr;
+        if (vkCreatePipelineCache(m_device, &pcci, nullptr, &m_pipelineCache) != VK_SUCCESS)
+            m_pipelineCache = VK_NULL_HANDLE;
+    }
+}
+
+void VkEngine::savePipelineCache() {
+    if (!m_pipelineCache || m_lost || m_pipelineCachePath.isEmpty() || !m_pipelineCacheDirty.load(std::memory_order_relaxed))
+        return;
+    size_t size = 0;
+    if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0 || size > (64u << 20))
+        return;
+    QByteArray data(qsizetype(size), Qt::Uninitialized);
+    if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, data.data()) != VK_SUCCESS || size == 0)
+        return;
+    data.resize(qsizetype(size));
+    if (QCryptographicHash::hash(data, QCryptographicHash::Sha256) == m_pipelineCacheLoadedSha)
+        return;
+    QDir().mkpath(QFileInfo(m_pipelineCachePath).path());
+    QSaveFile out(m_pipelineCachePath);
+    if (out.open(QIODevice::WriteOnly) && out.write(data) == data.size())
+        out.commit();
 }
 
 bool VkEngine::createPipeline(Pipeline &p, const char *spv, VkDescriptorType binding1, uint32_t pushSize,
@@ -913,7 +1021,7 @@ bool VkEngine::createPipeline(Pipeline &p, const char *spv, VkDescriptorType bin
 }
 
 bool VkEngine::createPipeline(Pipeline &p, const char *spv, const std::vector<VkDescriptorType> &types, uint32_t pushSize,
-                              std::string *failure) {
+                              std::string *failure, VkPipelineCache cache) {
     const QByteArray code = loadSpirv(spv);
     if (code.isEmpty() || code.size() % 4 != 0) {
         if (failure) *failure = std::string("shader missing: ") + spv;
@@ -957,12 +1065,14 @@ bool VkEngine::createPipeline(Pipeline &p, const char *spv, const std::vector<Vk
     cpci.stage.module = module;
     cpci.stage.pName = "main";
     cpci.layout = p.pipelineLayout;
-    const VkResult r = vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipeline);
+    const VkPipelineCache useCache = cache ? cache : m_pipelineCache;
+    const VkResult r = vkCreateComputePipelines(m_device, useCache, 1, &cpci, nullptr, &p.pipeline);
     vkDestroyShaderModule(m_device, module, nullptr);
     if (r != VK_SUCCESS) {
         if (failure) *failure = std::string("pipeline failed: ") + spv;
         return false;
     }
+    m_pipelineCacheDirty.store(true, std::memory_order_relaxed);
     return true;
 }
 
@@ -1006,22 +1116,53 @@ bool VkEngine::createPipelines(std::string *failure) {
     std::vector<std::string> failures(jobs.size());
     std::vector<char> made(jobs.size(), 0);
     std::atomic<size_t> next{0};
-    const auto work = [&] {
-        for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1))
-            made[i] = createPipeline(*jobs[i].pipeline, jobs[i].spv, jobs[i].types, jobs[i].pushSize, &failures[i]);
-    };
     unsigned wanted = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
     if (const char *asked = std::getenv("OMAEDIT_PIPELINE_THREADS")) {
         char *end = nullptr;
         const long count = std::strtol(asked, &end, 10);
         if (end != asked && count >= 1) wanted = unsigned(std::min(count, 64L));
     }
+    // Vulkan requires external synchronization on VkPipelineCache: when building
+    // pipelines concurrently, give each worker a cache seeded from disk and merge
+    // them into m_pipelineCache once the threads join.
+    std::vector<VkPipelineCache> workerCaches(wanted, m_pipelineCache);
+    if (wanted > 1 && m_pipelineCache) {
+        for (unsigned t = 0; t < wanted; ++t) {
+            VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            pcci.initialDataSize = size_t(m_pipelineCacheSeed.size());
+            pcci.pInitialData = m_pipelineCacheSeed.isEmpty() ? nullptr : m_pipelineCacheSeed.constData();
+            VkPipelineCache local = VK_NULL_HANDLE;
+            if (vkCreatePipelineCache(m_device, &pcci, nullptr, &local) != VK_SUCCESS) {
+                pcci.initialDataSize = 0;
+                pcci.pInitialData = nullptr;
+                if (vkCreatePipelineCache(m_device, &pcci, nullptr, &local) != VK_SUCCESS) local = VK_NULL_HANDLE;
+            }
+            workerCaches[t] = local;
+        }
+    }
+    const auto work = [&](unsigned slot) {
+        const VkPipelineCache cache = workerCaches[slot];
+        for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1))
+            made[i] = createPipeline(*jobs[i].pipeline, jobs[i].spv, jobs[i].types, jobs[i].pushSize, &failures[i], cache);
+    };
     std::vector<std::thread> helpers;
-    for (unsigned t = 1; t < wanted; ++t) helpers.emplace_back(work);
+    for (unsigned t = 1; t < wanted; ++t) helpers.emplace_back(work, t);
     std::string gradeFailure;
-    const bool grade = createGradePipeline(&gradeFailure);
-    work();
+    const bool grade = createGradePipeline(&gradeFailure, workerCaches[0]);
+    work(0);
     for (std::thread &helper : helpers) helper.join();
+    if (wanted > 1 && m_pipelineCache) {
+        std::vector<VkPipelineCache> toMerge;
+        toMerge.reserve(workerCaches.size());
+        for (VkPipelineCache cache : workerCaches)
+            if (cache && cache != m_pipelineCache) toMerge.push_back(cache);
+        if (!toMerge.empty())
+            vkMergePipelineCaches(m_device, m_pipelineCache, uint32_t(toMerge.size()), toMerge.data());
+        for (VkPipelineCache cache : toMerge)
+            vkDestroyPipelineCache(m_device, cache, nullptr);
+    }
+    m_pipelineCacheSeed.clear();
+    m_pipelineCacheSeed.squeeze();
     // The first that failed, in the order they are listed.
     for (size_t i = 0; i < jobs.size(); ++i)
         if (!made[i]) {
@@ -1057,16 +1198,20 @@ void VkEngine::shutdown() {
     // this nothing is recorded, so nothing below can send any.
     flush();
     // On FFmpeg's device its encoders may still be submitting: wait for our
-    // own queue only (theirs are theirs), under its lock.
-    if (m_ffDevice) {
-        // A start that failed before it had a queue has nothing to wait for.
-        if (m_queue) {
-            lockQueue();
-            vkQueueWaitIdle(m_queue);
-            unlockQueue();
+    // own queue only (theirs are theirs), under its lock. If the engine is
+    // already lost (e.g. a timed-out fence), do not block forever waiting for
+    // the hung queue/device to drain.
+    if (!m_lost) {
+        if (m_ffDevice) {
+            // A start that failed before it had a queue has nothing to wait for.
+            if (m_queue) {
+                lockQueue();
+                vkQueueWaitIdle(m_queue);
+                unlockQueue();
+            }
+        } else {
+            vkDeviceWaitIdle(m_device);
         }
-    } else {
-        vkDeviceWaitIdle(m_device);
     }
     m_submitted = false;
     m_tearingDown = true;  // waited for: destroyed for real from here
@@ -1118,6 +1263,11 @@ void VkEngine::shutdown() {
         if (p->pipeline) vkDestroyPipeline(m_device, p->pipeline, nullptr);
         if (p->pipelineLayout) vkDestroyPipelineLayout(m_device, p->pipelineLayout, nullptr);
         if (p->layout) vkDestroyDescriptorSetLayout(m_device, p->layout, nullptr);
+    }
+    savePipelineCache();
+    if (m_pipelineCache) {
+        vkDestroyPipelineCache(m_device, m_pipelineCache, nullptr);
+        m_pipelineCache = VK_NULL_HANDLE;
     }
     if (m_linear) vkDestroySampler(m_device, m_linear, nullptr);
     if (m_nearest) vkDestroySampler(m_device, m_nearest, nullptr);
@@ -1400,6 +1550,11 @@ bool VkEngine::submitRecorded() {
             signal.value = m_signalValues[i];
             vkSignalSemaphore(m_device, &signal);
         }
+        m_inFlightSignalSems.clear();
+        m_inFlightSignalValues.clear();
+    } else {
+        m_inFlightSignalSems = m_signalSems;
+        m_inFlightSignalValues = m_signalValues;
     }
     m_waitSems.clear(); m_waitValues.clear(); m_waitStages.clear();
     m_signalSems.clear(); m_signalValues.clear();
@@ -1417,7 +1572,19 @@ bool VkEngine::waitForWork() {
     VkResult r = VK_TIMEOUT;
     for (int turn = 0; turn < 6 && r == VK_TIMEOUT; ++turn)
         r = vkWaitForFences(m_device, 1, &m_fence, VK_TRUE, 5'000'000'000ull);  // 5 s
-    if (r == VK_SUCCESS) return true;
+    if (r == VK_SUCCESS) {
+        m_inFlightSignalSems.clear();
+        m_inFlightSignalValues.clear();
+        return true;
+    }
+    for (size_t i = 0; i < m_inFlightSignalSems.size(); ++i) {
+        VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+        signal.semaphore = m_inFlightSignalSems[i];
+        signal.value = m_inFlightSignalValues[i];
+        vkSignalSemaphore(m_device, &signal);
+    }
+    m_inFlightSignalSems.clear();
+    m_inFlightSignalValues.clear();
     fail(VK_ERROR_DEVICE_LOST);
     return false;
 }
@@ -1467,12 +1634,14 @@ void VkEngine::memoryBarrier() {
                          &b, 0, nullptr, 0, nullptr);
 }
 
-void VkEngine::hostReadBarrier() {
-    // The copy made visible to the host's reads once the fence is waited on.
+void VkEngine::hostReadBarrier(bool compute) {
+    // Make GPU writes (direct compute to host memory, or transfer copy) visible
+    // to host reads once the fence is waited on.
     VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.srcAccessMask = compute ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(m_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+    vkCmdPipelineBarrier(m_cmd, compute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
 }
 
 VkDescriptorPool VkEngine::makeDescriptorPool() {
@@ -2247,9 +2416,12 @@ bool VkEngine::filterImage(Image &img, int w, int h) {
 bool VkEngine::uploadAux(Image &img, VkFormat format, int w, int h, const void *data, size_t bytes) {
     flush();
     destroyImage(img);
-    if (!createImage(img, w, h, format, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) ||
-        !ensureBuffer(m_auxStaging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true) || !begin())
+    if (!createImage(img, w, h, format, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
         return false;
+    if (!ensureBuffer(m_auxStaging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true) || !begin()) {
+        destroyImage(img);
+        return false;
+    }
     std::memcpy(m_auxStaging.mapped, data, bytes);
     imageBarrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy region{};
@@ -2263,7 +2435,7 @@ bool VkEngine::uploadAux(Image &img, VkFormat format, int w, int h, const void *
 
 // ------------------------------------------------------------ grade plans
 
-bool VkEngine::createGradePipeline(std::string *failure) {
+bool VkEngine::createGradePipeline(std::string *failure, VkPipelineCache cache) {
     const QByteArray code = loadSpirv("grade.spv");
     if (code.isEmpty()) { if (failure) *failure = "shader missing: grade.spv"; return false; }
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -2299,9 +2471,11 @@ bool VkEngine::createGradePipeline(std::string *failure) {
     cpci.stage.module = module;
     cpci.stage.pName = "main";
     cpci.layout = m_grade.pipelineLayout;
-    const VkResult r = vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &cpci, nullptr, &m_grade.pipeline);
+    const VkPipelineCache useCache = cache ? cache : m_pipelineCache;
+    const VkResult r = vkCreateComputePipelines(m_device, useCache, 1, &cpci, nullptr, &m_grade.pipeline);
     vkDestroyShaderModule(m_device, module, nullptr);
     if (r != VK_SUCCESS) { if (failure) *failure = "pipeline failed: grade.spv"; return false; }
+    m_pipelineCacheDirty.store(true, std::memory_order_relaxed);
     return true;
 }
 
@@ -2315,10 +2489,24 @@ bool VkEngine::runPlan(Source::Step &st, const GradePlan &plan, const Image &inp
     if (!m_noPicture.image && !filterImage(m_noPicture, 1, 1)) return false;
     const float zero = 0.f;
     if (!m_noTable.image && !uploadAux(m_noTable, VK_FORMAT_R32_SFLOAT, 1, 1, &zero, sizeof zero)) return false;
-    if (int(st.regs.size()) < plan.registers) st.regs.resize(size_t(plan.registers));
+    if (int(st.regs.size()) > plan.registers) {
+        flush();
+        for (size_t r = size_t(plan.registers); r < st.regs.size(); ++r) destroyImage(st.regs[r]);
+        st.regs.resize(size_t(plan.registers));
+    } else if (int(st.regs.size()) < plan.registers) {
+        st.regs.resize(size_t(plan.registers));
+    }
     for (int r = 1; r < plan.registers; ++r)
         if (!filterImage(st.regs[size_t(r)], w, h)) return false;
-    // Its tables, uploaded once while the plan keeps them.
+    size_t neededPeople = 0;
+    for (const GradeOp &op : plan.ops)
+        if (op.kind == GradeOp::Kind::People) ++neededPeople;
+    if (st.people.size() > neededPeople) {
+        flush();
+        for (size_t i = neededPeople; i < st.people.size(); ++i) releaseStep(st.people[i]);
+        st.people.resize(neededPeople);
+    }
+    // Its tables and external mattes, uploaded once while the plan keeps them.
     std::vector<std::pair<std::shared_ptr<const std::vector<float>>, Image>> kept;
     auto tableFor = [&](const std::shared_ptr<const std::vector<float>> &table) -> const Image * {
         for (auto &k : kept) if (k.first == table) return &k.second;
@@ -2329,16 +2517,40 @@ bool VkEngine::runPlan(Source::Step &st, const GradePlan &plan, const Image &inp
         kept.emplace_back(table, img);
         return &kept.back().second;
     };
-    for (const GradeOp &op : plan.ops)
-        if (op.table && !tableFor(op.table)) { for (auto &k : kept) destroyImage(k.second); return false; }
-    // Tables the plan no longer uses go once the GPU has finished with them.
+    std::vector<std::pair<std::shared_ptr<const FilterImage>, Image>> keptMattes;
+    auto matteFor = [&](const std::shared_ptr<const FilterImage> &matte) -> const Image * {
+        for (auto &k : keptMattes) if (k.first == matte) return &k.second;
+        for (auto it = st.mattes.begin(); it != st.mattes.end(); ++it)
+            if (it->first == matte) { keptMattes.push_back(std::move(*it)); st.mattes.erase(it); return &keptMattes.back().second; }
+        Image img;
+        const size_t bytes = size_t(matte->width) * matte->height * 4;
+        if (!uploadAux(img, VK_FORMAT_R8G8B8A8_UNORM, matte->width, matte->height, matte->rgba.data(), bytes)) return nullptr;
+        keptMattes.emplace_back(matte, img);
+        return &keptMattes.back().second;
+    };
+    for (const GradeOp &op : plan.ops) {
+        if (op.table && !tableFor(op.table)) {
+            for (auto &k : kept) destroyImage(k.second);
+            for (auto &k : keptMattes) destroyImage(k.second);
+            return false;
+        }
+        if (op.image && op.image->width > 0 && op.image->height > 0 &&
+            op.image->rgba.size() >= size_t(op.image->width) * op.image->height * 4 && !matteFor(op.image)) {
+            for (auto &k : kept) destroyImage(k.second);
+            for (auto &k : keptMattes) destroyImage(k.second);
+            return false;
+        }
+    }
+    // Tables and mattes the plan no longer uses go once the GPU has finished with them.
     // With none to drop nothing waits: the clip's passes stay one piece of
     // work with what was recorded before them.
-    if (!st.tables.empty()) {
+    if (!st.tables.empty() || !st.mattes.empty()) {
         flush();
         for (auto &old : st.tables) destroyImage(old.second);
+        for (auto &old : st.mattes) destroyImage(old.second);
     }
     st.tables = std::move(kept);
+    st.mattes = std::move(keptMattes);
     auto picture = [&](int r) -> const Image & { return r == 0 ? input : st.regs[size_t(r)]; };
     int last = 0;
     size_t people = 0;
@@ -2347,10 +2559,15 @@ bool VkEngine::runPlan(Source::Step &st, const GradePlan &plan, const Image &inp
         Image &to = st.regs[size_t(op.target)];
         int kind = int(op.kind), has = 0;
         const Image *a = &m_noPicture, *b = &m_noPicture, *m = &m_noPicture, *table = &m_noTable;
+        VkSampler tableSampler = m_nearest;
         if (op.a >= 0) { a = &picture(op.a); has |= 1; }
         if (op.b >= 0) { b = &picture(op.b); has |= 2; }
         if (op.mask >= 0) { m = &picture(op.mask); has |= 4; }
         if (op.table) for (auto &k : st.tables) if (k.first == op.table) table = &k.second;
+        if (op.kind == GradeOp::Kind::ExternalMatte && op.image) {
+            for (auto &k : st.mattes)
+                if (k.first == op.image) { table = &k.second; tableSampler = m_linear; has |= 8; break; }
+        }
         if (op.kind == GradeOp::Kind::People) {
             // The network and its edges as RemoveBackground; a missing model, or a
             // device too small for the network, keys everything (has stays without a).
@@ -2387,7 +2604,7 @@ bool VkEngine::runPlan(Source::Step &st, const GradePlan &plan, const Image &inp
         VkDescriptorImageInfo infos[5] = {{VK_NULL_HANDLE, a->view, VK_IMAGE_LAYOUT_GENERAL},
                                           {VK_NULL_HANDLE, b->view, VK_IMAGE_LAYOUT_GENERAL},
                                           {VK_NULL_HANDLE, m->view, VK_IMAGE_LAYOUT_GENERAL},
-                                          {m_nearest, table->view, VK_IMAGE_LAYOUT_GENERAL},
+                                          {tableSampler, table->view, VK_IMAGE_LAYOUT_GENERAL},
                                           {VK_NULL_HANDLE, to.view, VK_IMAGE_LAYOUT_GENERAL}};
         VkWriteDescriptorSet writes[5]{};
         for (uint32_t i = 0; i < 5; ++i) {
@@ -2611,9 +2828,10 @@ bool VkEngine::buildProgram(const ColourProgram &program, ProgramPipe &p, std::s
     cpci.stage.module = module;
     cpci.stage.pName = "main";
     cpci.layout = p.pipe.pipelineLayout;
-    const VkResult made = vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipe.pipeline);
+    const VkResult made = vkCreateComputePipelines(m_device, m_pipelineCache, 1, &cpci, nullptr, &p.pipe.pipeline);
     vkDestroyShaderModule(m_device, module, nullptr);
     if (made != VK_SUCCESS) { *failure = "the GPU could not make the colour transform's pipeline"; return false; }
+    m_pipelineCacheDirty.store(true, std::memory_order_relaxed);
     if (resources.empty()) return true;
 
     // Its own resources, kept with it: they never change.
@@ -2872,14 +3090,16 @@ bool VkEngine::buildScopePipeline(const ColourProgram *program, const ProgramPip
         cpci.stage.module = module;
         cpci.stage.pName = "main";
         cpci.layout = p.pipelineLayout;
-        ok = vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipeline) == VK_SUCCESS;
+        ok = vkCreateComputePipelines(m_device, m_pipelineCache, 1, &cpci, nullptr, &p.pipeline) == VK_SUCCESS;
+        if (ok) m_pipelineCacheDirty.store(true, std::memory_order_relaxed);
     }
     vkDestroyShaderModule(m_device, module, nullptr);
     if (!ok) destroyPipeline(p);
     return ok;
 }
 
-bool VkEngine::countScopes(int source, const ColourProgram *program, const ScopeLayout &layout, std::vector<uint32_t> &cells) {
+bool VkEngine::recordCountScopes(int source, const ColourProgram *program, const ScopeLayout &layout) {
+    m_scopePending = false;
     if (!m_float64 || m_lost) return false;
     const Image *picture = &m_canvas;
     if (source >= 0) {
@@ -2965,16 +3185,31 @@ bool VkEngine::countScopes(int source, const ColourProgram *program, const Scope
     vkCmdDispatch(m_cmd, groups(groups(uint32_t(picture->width), kScopeTile), 8), groups(groups(uint32_t(picture->height), kScopeTile), 8), 1);
     memoryBarrier();
     vkCmdCopyBuffer(m_cmd, m_scopeDevice.buffer, m_scopeHost.buffer, uint32_t(counted.size()), counted.data());
-    hostReadBarrier();
+    hostReadBarrier(false);
+    m_pendingScopeCounted = std::move(counted);
+    m_pendingScopePixels = uint32_t(picture->width) * uint32_t(picture->height);
+    m_pendingScopeCells = layout.cells();
+    m_scopePending = true;
+    return true;
+}
+
+bool VkEngine::harvestScopes(const ScopeLayout &layout, std::vector<uint32_t> &cells) {
+    if (!m_scopePending || m_pendingScopeCells != layout.cells()) return false;
+    m_scopePending = false;
     flush();
-    if (m_lost) return false;
+    if (m_lost || !m_scopeHost.mapped) return false;
     cells.assign(layout.cells(), 0);
-    for (const VkBufferCopy &part : counted)
-        std::memcpy(reinterpret_cast<uint8_t *>(cells.data()) + part.srcOffset, static_cast<const uint8_t *>(m_scopeHost.mapped) + part.srcOffset, size_t(part.size));
+    for (const VkBufferCopy &part : m_pendingScopeCounted)
+        std::memcpy(reinterpret_cast<uint8_t *>(cells.data()) + part.srcOffset,
+                    static_cast<const uint8_t *>(m_scopeHost.mapped) + part.srcOffset, size_t(part.size));
     // The pass counted the pixels it left out (rare) where the count of
     // those it measured belongs: one cell every pixel added to would be slow.
-    cells[layout.pixelsAt()] = uint32_t(picture->width) * uint32_t(picture->height) - cells[layout.pixelsAt()];
+    cells[layout.pixelsAt()] = m_pendingScopePixels - cells[layout.pixelsAt()];
     return true;
+}
+
+bool VkEngine::countScopes(int source, const ColourProgram *program, const ScopeLayout &layout, std::vector<uint32_t> &cells) {
+    return recordCountScopes(source, program, layout) && harvestScopes(layout, cells);
 }
 
 // RemoveBackground: the network run on `in` into the step's matte (its aux
@@ -3127,6 +3362,7 @@ void VkEngine::releaseStep(Source::Step &st) {
         for (auto &h : st.held) destroyImage(h.first);
         for (auto &img : st.regs) destroyImage(img);
         for (auto &table : st.tables) destroyImage(table.second);
+        for (auto &matte : st.mattes) destroyImage(matte.second);
         for (auto &img : st.spare) destroyImage(img);
         for (auto &img : st.guide) destroyImage(img);
         for (auto &img : st.back) destroyImage(img);
@@ -3400,7 +3636,7 @@ bool VkEngine::recordPreview(const Image &picture, int w, int h, Buffer &device,
     // As the output readback measured (recordReadback): straight into host
     // memory, or converted on the GPU and copied across.
     const bool direct = m_readbackMode == 1;
-    if (device.size < size || host.size < size) flush();
+    if ((!direct && device.size < size) || host.size < size) flush();
     if ((!direct && !ensureBuffer(device, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false)) ||
         !ensureBuffer(host, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true))
         return false;
@@ -3412,12 +3648,12 @@ bool VkEngine::recordPreview(const Image &picture, int w, int h, Buffer &device,
     vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_preview.pipelineLayout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(m_cmd, m_preview.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
     vkCmdDispatch(m_cmd, groups(w, 16), groups(h, 16), 1);
-    memoryBarrier();
     if (!direct) {
+        memoryBarrier();
         VkBufferCopy copy{0, 0, size};
         vkCmdCopyBuffer(m_cmd, device.buffer, host.buffer, 1, &copy);
     }
-    hostReadBarrier();
+    hostReadBarrier(direct);
     return true;
 }
 
@@ -3429,9 +3665,25 @@ bool VkEngine::previewOf(const Image &picture, int w, int h, Bgra8Frame &out, bo
 
 bool VkEngine::previewInto(const Image &picture, int w, int h, uint8_t *to, int encoded) {
     if (!picture.image || !picture.initialised || w <= 0 || h <= 0 || m_lost) return false;
-    if (!recordPreview(picture, w, h, m_previewDevice, m_previewHost, encoded)) return false;
-    flush();
-    if (m_lost) return false;
+    if (m_readbackMode < 0) m_readbackMode = lookupReadbackMode(m_deviceUuid);
+    const bool calibrate = m_readbackMode < 0 && int64_t(w) * h >= 1000000;
+    if (calibrate) flush();
+    double took[2] = {0, 0};
+    for (int mode = calibrate ? 0 : -1; mode < (calibrate ? 2 : 0); ++mode) {
+        if (calibrate) m_readbackMode = mode;
+        const auto started = std::chrono::steady_clock::now();
+        if (!recordPreview(picture, w, h, m_previewDevice, m_previewHost, encoded)) {
+            if (calibrate) m_readbackMode = -1;
+            return false;
+        }
+        flush();
+        if (m_lost) return false;
+        took[mode < 0 ? 0 : mode] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    }
+    if (calibrate) {
+        m_readbackMode = took[1] < took[0] ? 1 : 0;
+        storeReadbackMode(m_deviceUuid, m_readbackMode);
+    }
     const size_t bytes = static_cast<size_t>(w) * h * 4;
     const auto *from = static_cast<const uint8_t *>(m_previewHost.mapped);
     // A large picture is copied out by rows on several threads.
@@ -3502,7 +3754,7 @@ bool VkEngine::recordReadback(const Image &picture, const OutputColour &colour, 
                               Buffer &host, Planes *planes) {
     if (m_readbackMode == 1) {
         if (!recordOutput(picture, colour, shape, host, host, planes, false)) return false;
-        hostReadBarrier();
+        hostReadBarrier(true);
         return true;
     }
     return recordOutput(picture, colour, shape, device, host, planes, true);
@@ -3531,7 +3783,9 @@ bool VkEngine::outputOf(const Image &picture, const OutputColour &colour, YuvFra
     Planes planes;
     // The first large readback tries both ways and keeps the faster (see
     // recordReadback); both give the same bytes.
+    if (m_readbackMode < 0) m_readbackMode = lookupReadbackMode(m_deviceUuid);
     const bool calibrate = m_readbackMode < 0 && qint64(w) * h >= 1000000;
+    if (calibrate) flush();
     double took[2] = {0, 0};
     for (int mode = calibrate ? 0 : -1; mode < (calibrate ? 2 : 0); ++mode) {
         if (calibrate) m_readbackMode = mode;
@@ -3542,7 +3796,10 @@ bool VkEngine::outputOf(const Image &picture, const OutputColour &colour, YuvFra
         took[mode < 0 ? 0 : mode] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     }
     // (Not calibrating, the loop above made the one readback.)
-    if (calibrate) m_readbackMode = took[1] < took[0] ? 1 : 0;
+    if (calibrate) {
+        m_readbackMode = took[1] < took[0] ? 1 : 0;
+        storeReadbackMode(m_deviceUuid, m_readbackMode);
+    }
     copyOutput(m_yuvHost, planes, out);
     return true;
 }

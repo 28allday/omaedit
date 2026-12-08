@@ -1,4 +1,5 @@
 #include "backend_p.h"
+#include "mediarefs.h"
 
 Backend::Backend(QObject *parent)
     : QObject(parent), m_chooser(new FileChooser(this)), m_worker(new PlayerWorker) {
@@ -83,19 +84,18 @@ void Backend::createParts() {
         m_backgroundTasks->post("warning", tr("Low disk space"), tr("%1 on the project volume. Free space before importing or rendering.").arg(free));
     });
     m_volumes->setProjectPath(m_projectPath);
-    // A drive holding the project, its media or their proxies stays mounted.
+    // A drive holding the project, its media (including inactive sequences and
+    // multicam angles) or their proxies stays mounted.
     m_volumes->setInUse([this](const QString &mountPoint) -> QString {
         const QString root = mountPoint.endsWith(QLatin1Char('/')) ? mountPoint : mountPoint + QLatin1Char('/');
         const auto on = [&](const QString &path) { return !path.isEmpty() && (path.startsWith(root) || path == mountPoint); };
         if (on(m_projectPath))
             return m_projectPath;
-        for (const QVariantList *list : {&m_library, &m_timeline, &m_connected})
-            for (const QVariant &value : *list) {
-                const QVariantMap entry = value.toMap();
-                for (const char *key : {"path", "proxyPath"})
-                    if (const QString path = entry.value(QLatin1String(key)).toString(); on(path))
-                        return path;
-            }
+        const QSet<QString> referenced = MediaRefs::paths(
+            QVariantList{QVariant(m_library), QVariant(m_timeline), QVariant(m_connected), QVariant(m_sequences)});
+        for (const QString &path : referenced)
+            if (on(path))
+                return path;
         return QString();
     });
     connect(m_volumes, &Volumes::diskActionFinished, this,
@@ -641,11 +641,20 @@ void Backend::wireProjectFiles() {
         else setStatus(error);
         emit projectCreateFinished(request,created,error);
     });
+    connect(m_worker, &PlayerWorker::timelineClearRefused, this, [this](const QString &reason) {
+        m_projectLoadPending = false;
+        emit projectBusyChanged();
+        if (!reason.isEmpty()) {
+            setStatus(reason);
+            emit failed(reason);
+        }
+    });
     connect(m_worker, &PlayerWorker::timelineCleared, this, [this] {
         if (!m_configuredProjectRequest) { m_projectLoadPending = false; emit projectBusyChanged(); }
         discardRecovery();
         // Arrives after the empty-timeline announce (which dirtied us).
         ++m_mediaGeneration; m_mediaTasks->cancelAll();
+        cancelProjectAsyncJobs();
         m_timelineImportDocument.clear(); m_timelineImportTask.clear();
         setMediaGang(false); m_pendingMediaPreview.clear(); m_mediaPreviews.clear(); emit mediaPreviewsChanged();
         m_mediaCatalog->restore({});
@@ -754,6 +763,7 @@ void Backend::onProjectLoaded(bool ok, const QString &path, const QStringList &,
     // These imports are part of the load, so they must not dirty it.
     m_restoringLibrary = true;
     ++m_mediaGeneration; m_mediaTasks->cancelAll();
+    cancelProjectAsyncJobs();
     m_timelineImportDocument.clear(); m_timelineImportTask.clear();
     setMediaGang(false); m_pendingMediaPreview.clear(); m_mediaPreviews.clear(); emit mediaPreviewsChanged();
     m_mediaCatalog->restore({});
@@ -1097,6 +1107,49 @@ void Backend::setBusy(bool busy) {
     emit busyChanged();
 }
 
+void Backend::updateBusy() {
+    setBusy(m_syncing || !m_restorePending.isEmpty() || !m_openPending.isEmpty());
+}
+
+void Backend::cancelProjectAsyncJobs() {
+    m_captionQueue.clear();
+    m_captionTried.clear();
+    m_twoChannelTranscripts.clear();
+    m_regeneratingCaptions = false;
+    if (m_transcriber)
+        m_transcriber->cancel();
+    if (m_beatMapper) {
+        const QSet<QString> beatPaths = std::exchange(m_beatJobs, {});
+        for (const QString &beatPath : beatPaths)
+            m_beatMapper->cancel(beatPath);
+    }
+    const bool wasDetecting = detectingEdits();
+    const bool wasReframing = reframing();
+    for (auto *tool : {&m_detectProc, &m_matchProc, &m_reframeProc}) {
+        if (!*tool)
+            continue;
+        (*tool)->disconnect(this);
+        (*tool)->kill();
+        tool->release()->deleteLater();
+    }
+    m_reframeQueue.clear();
+    m_matchReference.clear();
+    if (wasDetecting)
+        emit detectingEditsChanged();
+    if (wasReframing)
+        emit reframingChanged();
+    if (m_syncing) {
+        m_syncing = false;
+        emit syncingChanged();
+    }
+    m_pendingMulticam.clear();
+    m_openPending.clear();
+    m_restorePending.clear();
+    m_restoreOrder.clear();
+    m_mediaAvailability.clear();
+    updateBusy();
+}
+
 void Backend::setDirty(bool dirty, bool workerUpdate) {
     if (dirty) {
         ++m_projectRevision;
@@ -1120,15 +1173,18 @@ bool Backend::hasPendingWork() const {
     }
     // A load is not settled until the worker has named the opened project's
     // timelines (it always answers: see PlayerWorker::loadProject).
-    return m_sequencesEchoPending || projectBusy() || busy() || !m_restorePending.isEmpty() || m_mediaTasks->running() ||
-           m_soundLibrary->scanning() || m_projectArchive->busy() ||
+    return m_sequencesEchoPending || projectBusy() || busy() || !m_restorePending.isEmpty() || !m_openPending.isEmpty() ||
+           m_mediaTasks->running() || m_soundLibrary->scanning() || m_projectArchive->busy() ||
            (m_renderQueue->active() &&
             m_renderQueue->job(m_renderQueue->activeJob()).value("status") != "paused") ||
            !renderJob().isEmpty() || !stabJob().isEmpty() || !trackJob().isEmpty() ||
            (m_interchangePool && m_interchangePool->activeThreadCount() > 0) ||
-           !m_aafTaskId.isEmpty() || m_colorMatteBusy || m_lutPreviewBusy ||
+           !m_aafTaskId.isEmpty() || m_colorMatteBusy || m_lutPreviewBusy || m_effectPreviewBusy ||
            m_loudnessPass->running() ||
-           m_transcriber->running() ||
+           m_transcriber->running() || !m_captionQueue.isEmpty() ||
+           (m_beatMapper && m_beatMapper->busy()) || m_syncing ||
+           !m_relinkResults.isEmpty() || !m_timelineImportTask.isEmpty() ||
+           !m_archiveRequest.isEmpty() || m_autosavePending || !m_sequenceCreateContexts.isEmpty() ||
            !m_maskJob.isEmpty() || m_hardware->busy() ||
            // Tools that measure with a process or a pool job and edit when
            // it ends.

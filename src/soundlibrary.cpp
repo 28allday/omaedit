@@ -463,9 +463,22 @@ QString SoundLibrary::scanStatus() const {
 }
 
 void SoundLibrary::scanFolders() {
-    if (!m_folderScanning) {
-        emit scanningChanged();
-        return;
+    QStringList roots;
+    if (m_folderScanning) {
+        roots = m_folders;
+        for (const QString &p : std::as_const(m_filedPaths))
+            if (!roots.contains(p)) roots.append(p);
+    } else {
+        // Folder scanning is off: scan only explicitly filed audio files,
+        // never walking user directories.
+        for (const QString &p : std::as_const(m_filedPaths))
+            if (!roots.contains(p)) roots.append(p);
+        for (const QString &p : std::as_const(m_folders))
+            if (QFileInfo(p).isFile() && !roots.contains(p)) roots.append(p);
+        if (roots.isEmpty()) {
+            emit scanningChanged();
+            return;
+        }
     }
     if (m_loading) {
         // Hold the scan until the catalogue lands: scanning now would probe
@@ -485,7 +498,7 @@ void SoundLibrary::scanFolders() {
     m_discovering = true;
     m_scanMessage.clear();
     emit scanningChanged();
-    m_scanner->submit({m_generation, m_folders, m_cache, m_overrides, m_tags,
+    m_scanner->submit({m_generation, std::move(roots), m_cache, m_overrides, m_tags,
                        m_favorites, m_items, m_scanAlive});
 }
 
@@ -670,13 +683,14 @@ void SoundLibrary::addFolder(const QString &path) {
 }
 
 void SoundLibrary::removeFolder(const QString &path) {
-    const bool present = m_folders.removeAll(path) > 0;
+    const bool inFolders = m_folders.removeAll(path) > 0;
+    const bool inFiled = m_filedPaths.removeAll(path) > 0;
     if (m_loading) m_removedFolders.insert(path); // the catalogue may still list it
-    if (!present)
+    if (!inFolders && !inFiled)
         return;
-    emit foldersChanged();
+    if (inFolders) emit foldersChanged();
     scanFolders();
-    touch();
+    if (inFolders) touch();
 }
 
 void SoundLibrary::rescan() {
@@ -685,21 +699,28 @@ void SoundLibrary::rescan() {
 
 void SoundLibrary::addPaths(const QStringList &paths) {
     bool changed = false;
+    bool persisted = false;
     for (const QString &p : paths) {
         const QFileInfo info(p);
-        if (p.isEmpty() || m_folders.contains(info.absoluteFilePath()))
+        const QString abs = info.absoluteFilePath();
+        if (p.isEmpty() || m_folders.contains(abs) || m_filedPaths.contains(abs))
             continue;
         if (!audioExtensions().contains(info.suffix().toLower()))
             continue;
-        m_removedFolders.remove(info.absoluteFilePath());
-        m_folders.append(info.absoluteFilePath());
+        if (m_folderScanning) {
+            m_removedFolders.remove(abs);
+            m_folders.append(abs);
+            persisted = true;
+        } else {
+            m_filedPaths.append(abs);
+        }
         changed = true;
     }
     if (!changed)
         return;
-    emit foldersChanged();
+    if (persisted) emit foldersChanged();
     scanFolders();
-    touch();
+    if (persisted) touch();
 }
 
 QString SoundLibrary::setCategory(const QString &path, const QString &name) {

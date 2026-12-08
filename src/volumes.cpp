@@ -1,5 +1,6 @@
 #include "volumes.h"
 #include "backgroundtasks.h"
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QHash>
@@ -11,13 +12,16 @@
 #include <utility>
 
 Volumes::Volumes(QObject *parent) : QObject(parent) {
+    const bool agent = qApp && qApp->property("omaedit.agent").toBool();
     m_pool.setMaxThreadCount(1);
     connect(&m_timer, &QTimer::timeout, this, &Volumes::refreshDiskFree);
     connect(&m_timer, &QTimer::timeout, this, &Volumes::refreshDrives);
-    m_timer.start(30000);
+    if (!agent)
+        m_timer.start(30000);
     m_mounted = scanDrives(); // at once, for the first view
     m_drives = m_mounted;
-    useDiskBus(QDBusConnection::systemBus());
+    if (!agent)
+        useDiskBus(QDBusConnection::systemBus());
 }
 
 void Volumes::useDiskBus(const QDBusConnection &bus) {
@@ -101,14 +105,34 @@ QString Volumes::driveOf(const QString &path) const {
     return removable ? best : QString();
 }
 
-void Volumes::mount(const QString &object) { m_disks->mount(object); }
+void Volumes::mount(const QString &object) {
+    if (!m_disks) {
+        emit diskActionFinished(object, QStringLiteral("mount"), false,
+                                tr("The disk service (udisks2) is not running, so drives cannot be mounted or ejected from OmaEdit."),
+                                QString());
+        return;
+    }
+    m_disks->mount(object);
+}
 
 void Volumes::unmount(const QString &object) {
+    if (!m_disks) {
+        emit diskActionFinished(object, QStringLiteral("unmount"), false,
+                                tr("The disk service (udisks2) is not running, so drives cannot be mounted or ejected from OmaEdit."),
+                                QString());
+        return;
+    }
     if (!refuseInUse(object, QStringLiteral("unmount")))
         m_disks->unmount(object);
 }
 
 void Volumes::eject(const QString &object) {
+    if (!m_disks) {
+        emit diskActionFinished(object, QStringLiteral("eject"), false,
+                                tr("The disk service (udisks2) is not running, so drives cannot be mounted or ejected from OmaEdit."),
+                                QString());
+        return;
+    }
     if (!refuseInUse(object, QStringLiteral("eject")))
         m_disks->eject(object);
 }
@@ -170,8 +194,9 @@ QVariantList Volumes::scanDrives() {
             || root.startsWith(QStringLiteral("/var/"))
             || (root.startsWith(QStringLiteral("/run")) && !root.startsWith(QStringLiteral("/run/media")));
     };
+    const QList<QStorageInfo> mounted = QStorageInfo::mountedVolumes();
     QHash<QByteArray, QString> shortestByDevice;
-    for (const QStorageInfo &volume : QStorageInfo::mountedVolumes()) {
+    for (const QStorageInfo &volume : mounted) {
         if (!volume.isValid() || !volume.isReady() || volume.bytesTotal() <= 0 || systemMount(volume))
             continue;
         const QByteArray device = volume.device();
@@ -181,7 +206,7 @@ QVariantList Volumes::scanDrives() {
         if (it == shortestByDevice.constEnd() || volume.rootPath().length() < it->length())
             shortestByDevice.insert(device, volume.rootPath());
     }
-    for (const QStorageInfo &volume : QStorageInfo::mountedVolumes()) {
+    for (const QStorageInfo &volume : mounted) {
         if (!volume.device().isEmpty() && shortestByDevice.value(volume.device()) != volume.rootPath())
             continue;
         if (!volume.isValid() || !volume.isReady() || volume.bytesTotal() <= 0)

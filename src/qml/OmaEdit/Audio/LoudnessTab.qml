@@ -151,7 +151,11 @@ Rectangle {
                         width: parent.width - verdictIcon.width - Theme.s2
                         wrapMode: Text.WordWrap
                         anchors.verticalCenter: parent.verticalCenter
-                        text: root.analysis.stale === true ? qsTr("Mix changed. Analyse again to measure the current sound.") : root.v("integrated") <= -99 ? qsTr("Play or analyse to measure against %1 LUFS ±%2, %3 dBTP").arg(root.target.lufs).arg(root.target.tolerance).arg(root.target.peak)
+                        text: root.analysis.stale === true ? qsTr("Mix changed. Analyse again to measure the current sound.")
+                            : root.v("integrated") <= -99
+                                ? (root.analysis.note !== undefined && root.analysis.note !== ""
+                                   ? root.analysis.note
+                                   : qsTr("Play or analyse to measure against %1 LUFS ±%2, %3 dBTP").arg(root.target.lufs).arg(root.target.tolerance).arg(root.target.peak))
                             : root.passes ? qsTr("Passes %1").arg(root.target.name)
                             : !root.integratedOk ? qsTr("%1 LU %2 target").arg(Math.abs(root.v("integrated") - root.target.lufs).toFixed(1)).arg(root.v("integrated") > root.target.lufs ? qsTr("over") : qsTr("under"))
                             : !root.peakOk ? qsTr("True peak above %1 dBTP").arg(root.target.peak) : qsTr("Loudness range above %1 LU").arg(root.target.lra)

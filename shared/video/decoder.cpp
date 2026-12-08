@@ -49,7 +49,28 @@ void enableDriverVideoQueues() {
             flags.append(flag);
     qputenv("ANV_DEBUG", flags.join(','));
 }
+namespace {
+std::atomic<std::recursive_mutex *> loaderLock{nullptr};
+std::atomic<SharedVulkanDevice> sharedDeviceProvider{nullptr};
+std::unique_lock<std::recursive_mutex> lockVulkanLoader() {
+    if (auto *mutex = loaderLock.load(std::memory_order_acquire))
+        return std::unique_lock<std::recursive_mutex>(*mutex);
+    return {};
+}
+} // namespace
+void setLoaderLock(std::recursive_mutex *lock) { loaderLock.store(lock, std::memory_order_release); }
+void setSharedVulkanDevice(SharedVulkanDevice provider) {
+    sharedDeviceProvider.store(provider, std::memory_order_release);
+}
+AVBufferRef *sharedVulkanDevice(int *index) {
+    if (auto provider = sharedDeviceProvider.load(std::memory_order_acquire))
+        return provider(index);
+    if (index)
+        *index = -1;
+    return nullptr;
+}
 QStringList vulkanDecodeDevices() {
+    const auto loaderGuard = lockVulkanLoader();
     QStringList devices;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_3;
@@ -386,20 +407,26 @@ struct Decoder::State {
         heldFromKept = false;
     }
     void close() {
-        avcodec_free_context(&codec);
+        const bool hadVulkan = hardwareFormat == AV_PIX_FMT_VULKAN || (codec && codec->hw_device_ctx) ||
+                               downloadContext || (held && held->format == AV_PIX_FMT_VULKAN) ||
+                               (decoded && decoded->format == AV_PIX_FMT_VULKAN);
+        {
+            const auto loaderGuard = hadVulkan ? lockVulkanLoader() : std::unique_lock<std::recursive_mutex>{};
+            avcodec_free_context(&codec);
+            av_buffer_unref(&downloadContext);
+            if (decoded)
+                av_frame_unref(decoded);
+            if (held)
+                av_frame_unref(held);
+            if (download)
+                av_frame_unref(download);
+            if (upright)
+                av_frame_unref(upright);
+            forget();
+        }
         avformat_close_input(&format);
-        av_buffer_unref(&downloadContext);
         if (packet)
             av_packet_unref(packet);
-        if (decoded)
-            av_frame_unref(decoded);
-        if (held)
-            av_frame_unref(held);
-        if (download)
-            av_frame_unref(download);
-        if (upright)
-            av_frame_unref(upright);
-        forget();
         stream = -1;
         last = soughtTo = interrupted = AV_NOPTS_VALUE;
         pending = draining = ended = ready = downloaded = uprightReady = dirty = stalled = false;
@@ -546,6 +573,8 @@ struct Decoder::State {
                 }
             } else {
                 const auto device = options.device.toUtf8();
+                const auto loaderGuard =
+                    type == AV_HWDEVICE_TYPE_VULKAN ? lockVulkanLoader() : std::unique_lock<std::recursive_mutex>{};
                 code = av_hwdevice_ctx_create(&codec->hw_device_ctx, type,
                                               device.isEmpty() ? nullptr : device.constData(), nullptr, 0);
                 if (code < 0) {
@@ -582,6 +611,9 @@ struct Decoder::State {
                 // dimensions change. Retained caller images own their pixels.
                 if (!downloadContext || downloadContext->data != held->hw_frames_ctx->data ||
                     download->width != held->width || download->height != held->height) {
+                    const auto loaderGuard = hardwareFormat == AV_PIX_FMT_VULKAN
+                                                 ? lockVulkanLoader()
+                                                 : std::unique_lock<std::recursive_mutex>{};
                     av_frame_unref(download);
                     av_buffer_unref(&downloadContext);
                     downloadContext = av_buffer_ref(held->hw_frames_ctx);
@@ -620,6 +652,10 @@ struct Decoder::State {
         const auto *parameters = format->streams[stream]->codecpar;
         if (result->colorspace == AVCOL_SPC_UNSPECIFIED)
             result->colorspace = parameters->color_space;
+        if (result->color_trc == AVCOL_TRC_UNSPECIFIED)
+            result->color_trc = parameters->color_trc;
+        if (result->color_primaries == AVCOL_PRI_UNSPECIFIED)
+            result->color_primaries = parameters->color_primaries;
         if (result->color_range == AVCOL_RANGE_UNSPECIFIED)
             result->color_range = parameters->color_range;
         if (result->chroma_location == AVCHROMA_LOC_UNSPECIFIED)

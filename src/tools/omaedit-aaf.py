@@ -121,14 +121,14 @@ def write(json_path, aaf_path):
                         # `duration * |speed|` frames of source. Reverse is carried as the sign.
                         ratio = Fraction(speed).limit_denominator(100000)
                         consumed = max(1, int(round((duration + pending) * abs(speed))))
-                        clip = master.create_source_clip(slot_id, start=int(round((int(item["sourceIn"]) - pending) * abs(speed))), length=consumed, media_kind=media_kind)
+                        clip = master.create_source_clip(slot_id, start=max(0, int(round((int(item["sourceIn"]) - pending) * abs(speed)))), length=consumed, media_kind=media_kind)
                         op_def, param_def = speed_defs()
                         group = f.create.OperationGroup(op_def, length=duration + pending, media_kind=media_kind)
                         group.segments.append(clip)
                         group.parameters.append(f.create.ConstantValue(param_def, ratio))
                         seq.components.append(group)
                     else:
-                        clip = master.create_source_clip(slot_id, start=int(item["sourceIn"]) - pending, length=duration + pending, media_kind=media_kind)
+                        clip = master.create_source_clip(slot_id, start=max(0, int(item["sourceIn"]) - pending), length=duration + pending, media_kind=media_kind)
                         seq.components.append(clip)
                     if item.get("markers"):
                         notes.append("%s: clip markers not written" % item.get("name", "?"))
@@ -171,8 +171,9 @@ def read(aaf_path, json_path):
             try:
                 for loc in mob.descriptor["Locator"].value:
                     url = loc["URLString"].value
-                    if url.startswith("file://"):
-                        return urllib.parse.unquote(url[7:])
+                    parsed = urllib.parse.urlparse(url)
+                    if parsed.scheme.lower() == "file":
+                        return urllib.parse.unquote(parsed.path)
                     return url
             except Exception:
                 return ""
@@ -217,10 +218,16 @@ def read(aaf_path, json_path):
             seg = slot.segment
             if not isinstance(seg, aaf2.components.Sequence):
                 continue
+            media_kind = str(seg.media_kind or "").lower()
+            if media_kind in ("picture", "legacypicture", "picturewithmatte"):
+                kind = "video"
+            elif media_kind in ("sound", "legacysound"):
+                kind = "audio"
+            else:
+                continue
             rate = Fraction(slot.edit_rate)
             if not seen_rate:
                 doc["fpsNum"], doc["fpsDen"] = rate.numerator, rate.denominator; seen_rate = True
-            kind = "audio" if str(seg.media_kind).lower() == "sound" else "video"
             track = {"kind": kind, "name": slot.name or "", "locked": False, "muted": False, "disabled": False, "items": []}
             cursor = 0
             pending_in = 0
@@ -230,9 +237,10 @@ def read(aaf_path, json_path):
                     # segment and the first `length` of the incoming one. The editor keeps
                     # the whole overlap on the outgoing side, so the incoming clip's visible
                     # range starts `length` frames in; the cut point does not change that.
+                    if not track["items"]:
+                        continue
                     length = int(comp_item.length)
-                    if track["items"]:
-                        track["items"][-1]["transitionOut"] = length
+                    track["items"][-1]["transitionOut"] = length
                     pending_in = length
                     cursor -= length
                     continue
@@ -269,8 +277,12 @@ def read(aaf_path, json_path):
                             pass
                 if item["duration"] > 0 and item["kind"] == "clip":  # filler is implied by the next start
                     track["items"].append(item)
+                elif pending_in > 0 and track["items"]:
+                    track["items"][-1]["transitionOut"] = 0
                 cursor += length
                 pending_in = 0
+            if pending_in > 0 and track["items"]:
+                track["items"][-1]["transitionOut"] = 0
             doc["tracks"].append(track)
     doc["tracks"] = [t for t in doc["tracks"] if t["kind"] == "video"] + [t for t in doc["tracks"] if t["kind"] == "audio"]
     json.dump(doc, open(json_path, "w"))

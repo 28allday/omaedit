@@ -641,6 +641,7 @@ Rectangle {
                     objectName: "setting:hw"
                     tip: qsTr("Use the CPU, NVIDIA/VA-API for H.264, HEVC and AV1, or Vulkan for progressive ProRes 422")
                     width: parent.width
+                    enabled: ["h264", "hevc", "av1", "prores"].indexOf(root.vcodec) >= 0
                     model: root.hwOptions.map(function (h) { return h.label })
                     currentIndex: root.indexOfKey(root.hwOptions, root.chosenHw)
                     onActivated: function (i) { root.specEdited("hw", root.hwOptions[i].key) }

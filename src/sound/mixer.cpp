@@ -64,6 +64,23 @@ double number(const QVariantMap &m, const QString &key, double fallback = 0) {
     return std::isfinite(v) ? v : fallback;
 }
 
+// A clip's channel map: fold to mono, swap L/R, or duplicate one side to both.
+void applyAudioMap(float *pcm, int n, int ch, const QString &audioMap) {
+    if (audioMap.isEmpty() || ch < 2) return;
+    const bool isMono = audioMap == QLatin1String("mono");
+    const bool isSwap = !isMono && audioMap == QLatin1String("swap");
+    const bool isLeft = !isMono && !isSwap && audioMap == QLatin1String("left");
+    const bool isRight = !isMono && !isSwap && !isLeft && audioMap == QLatin1String("right");
+    if (!isMono && !isSwap && !isLeft && !isRight) return;
+    for (int i = 0; i < n; ++i) {
+        float &l = pcm[i * ch], &r = pcm[i * ch + 1];
+        if (isMono) l = r = (l + r) * 0.5f;
+        else if (isSwap) std::swap(l, r);
+        else if (isLeft) r = l;
+        else l = r;
+    }
+}
+
 // A clip's level keyframes ({frame, db} maps, clip frames from its first).
 struct Keys {
     std::vector<std::pair<double, double>> points;
@@ -248,19 +265,41 @@ struct Mixer::State {
         }
         chain.run(data, first, n, channels, rate);
     }
-    // Each strip's fader, read from its mix map once and kept while the map
-    // stays the same.
-    using KeptFader = std::pair<QVariantMap, Fader>;
-    std::unordered_map<int, KeptFader> trackFaders;
-    std::unordered_map<QString, KeptFader> busFaders;
-    KeptFader masterFader;
-    template <typename Map, typename Key>
-    static const Fader &faderOf(Map &faders, const Key &key, const QVariantMap &mix) {
-        auto it = faders.find(key);
-        if (it == faders.end()) it = faders.emplace(key, KeptFader{mix, Fader(mix)}).first;
-        else if (it->second.first != mix) it->second = KeptFader{mix, Fader(mix)};
-        return it->second.second;
-    }
+    // Precomputed strip routing topology, topological bus order, solo sets,
+    // and faders — built once in layout() instead of per rendered frame.
+    struct RouteSend {
+        QString bus;
+        bool pre = false;
+        double amount = 0;
+    };
+    struct TrackRoute {
+        int index = 0;
+        QVariantMap mix;
+        Fader fader;
+        QString output;
+        std::vector<RouteSend> sends;
+        int channelTarget = -2;  // -2 = stereo (no fold), -1..5 = mono target channel
+        bool silenced = false;
+    };
+    struct BusRoute {
+        QString id;
+        QVariantMap mix;
+        Fader fader;
+        QString output;
+        std::vector<RouteSend> sends;
+        bool muted = false;
+    };
+    struct RoutingPlan {
+        bool hasTracks = false;
+        QSet<QString> validBuses;
+        bool hasBusSolo = false;
+        QSet<QString> soloAncestors;
+        QSet<QString> soloDownstream;
+        std::vector<TrackRoute> tracks;
+        std::vector<BusRoute> buses;
+        Fader masterFader;
+    };
+    RoutingPlan routing;
     QString unsupported;
     int layoutRate = 0;  // the clock the clips are laid out on
     void layout(int rate);
@@ -347,17 +386,47 @@ bool Mixer::sounds(const QVariantMap &e) {
 }
 
 // The gain that brings a clip's source range to -23 LUFS integrated (EBU
-// R128), within ±15 dB; unity when it is silent. NaN when it cannot be read.
+// R128), within ±24 dB; unity when it is silent. NaN when it cannot be read.
 double Mixer::State::normalization(const Clip &c, int rate, QString *error) {
-    // What the clip plays of its source: for a clip at a constant speed, that
-    // much more or less of it; for a reversed one, on the reversed clock.
-    const bool plain = !c.ramp && !c.segments;
-    const qint64 length = plain && c.stretch != 1 ? qint64(std::llround(double(c.end - c.first) * c.stretch)) : c.end - c.first;
-    const bool reverse = plain && c.reverse;
-    const QString key = c.path + QLatin1Char('#') + QString::number(c.stream) + QLatin1Char('#') + QString::number(c.source)
+    // What the clip plays of its source: for a speed ramp or segmented map,
+    // the actual source span traversed; for a constant speed, that much more
+    // or less; for a reversed plain/stretched clip, on the reversed clock.
+    const RetimeMap *map = c.ramp ? c.ramp.get() : c.segments.get();
+    qint64 sourceStart = c.source;
+    qint64 length = 0;
+    bool reverse = false;
+    if (map) {
+        double lo = std::numeric_limits<double>::infinity();
+        double hi = -lo;
+        const double maxEnd = map->sourceLength() * c.sourceScale / fps * rate;
+        for (int f = 0; f < c.frames; ++f) {
+            const auto pt = map->sample(int(c.in) + f);
+            if (!pt.valid || pt.source == pt.nextSource) continue;
+            const double a = std::clamp(pt.source * c.sourceScale / fps * rate, 0., maxEnd);
+            const double b = std::clamp(pt.nextSource * c.sourceScale / fps * rate, 0., maxEnd);
+            lo = std::min(lo, std::min(a, b));
+            hi = std::max(hi, std::max(a, b));
+        }
+        if (lo < hi) {
+            sourceStart = std::max<qint64>(0, qint64(std::floor(lo)));
+            length = std::max<qint64>(0, qint64(std::ceil(hi)) - sourceStart);
+        } else {
+            length = 0;
+        }
+    } else {
+        length = c.stretch != 1 ? qint64(std::llround(double(c.end - c.first) * c.stretch)) : c.end - c.first;
+        reverse = c.reverse;
+    }
+    const QString key = c.path + QLatin1Char('#') + QString::number(c.stream) + QLatin1Char('#') + QString::number(sourceStart)
                         + QLatin1Char('+') + QString::number(length) + QLatin1Char('@') + QString::number(rate)
-                        + (reverse ? QStringLiteral("#r") : QString()) + QLatin1Char('#') + QString::fromLatin1(c.nestContent);
+                        + (reverse ? QStringLiteral("#r") : QString()) + QLatin1Char('#') + c.audioMap
+                        + QLatin1Char('#') + QString::fromLatin1(c.nestContent);
     if (const auto it = normalizations.constFind(key); it != normalizations.constEnd()) return *it;
+    if (length <= 0) {
+        if (normalizations.size() > 256) normalizations.clear();
+        normalizations.insert(key, 1.);
+        return 1.;
+    }
     const Source r = source(c, error, reverse);
     if (!r) return std::nan("");
     LoudnessMeter meter;
@@ -365,12 +434,13 @@ double Mixer::State::normalization(const Clip &c, int rate, QString *error) {
     const int block = rate;  // a second at a time
     for (qint64 at = 0; at < length; at += block) {
         const int n = int(std::min<qint64>(block, length - at));
-        const QVector<float> pcm = r.read(c.source + at, n, rate, 2, error);
+        QVector<float> pcm = r.read(sourceStart + at, n, rate, 2, error);
         if (pcm.size() != n * 2) return std::nan("");
+        applyAudioMap(pcm.data(), n, 2, c.audioMap);
         meter.push(pcm.constData(), n);
     }
     const double loudness = meter.integrated();
-    const double g = loudness <= -70 ? 1. : gain(std::clamp(-23. - loudness, -15., 15.));
+    const double g = loudness <= -70 ? 1. : gain(std::clamp(-23. - loudness, -24., 24.));
     if (normalizations.size() > 256) normalizations.clear();
     normalizations.insert(key, g);
     return g;
@@ -426,17 +496,25 @@ bool Mixer::State::rampSamples(const Clip &c, qint64 from, int n, int rate, int 
 
 bool Mixer::State::stretchSamples(const Clip &c, Stretch &st, qint64 from, int n, int rate, int ch, bool reverse, double start,
                                   double speed, QVector<float> &out, QString *error) {
+    speed = std::clamp(speed, 0.05, 20.0);
     const Source r = source(c, error, reverse);
     if (!r) return false;
-    const auto read = [&](double at, int count, std::vector<std::vector<float>> &planes) {
+    const auto read = [&](double at, int count, std::vector<std::vector<float>> &planes) -> bool {
         const qint64 first = qint64(std::llround(at));
-        const QVector<float> pcm = first + count <= 0 ? QVector<float>(count * ch, 0.f)
-                                 : r.read(std::max<qint64>(0, first), count - int(std::max<qint64>(0, -first)), rate, ch, error);
         const int lead = int(std::max<qint64>(0, -first));  // before the source: silence
+        QVector<float> pcm;
+        if (first + count > 0) {
+            QString localError;
+            QString *err = error ? error : &localError;
+            err->clear();
+            pcm = r.read(std::max<qint64>(0, first), count - lead, rate, ch, err);
+            if (pcm.isEmpty() || !err->isEmpty()) return false;
+        }
         for (int q = 0; q < ch; ++q) {
             planes[size_t(q)].assign(size_t(count), 0.f);
             for (int k = lead; k < count && (k - lead) * ch + q < pcm.size(); ++k) planes[size_t(q)][size_t(k)] = pcm[(k - lead) * ch + q];
         }
+        return true;
     };
     // Carry on while the reads follow on (the speed may change between
     // segments); start again after a jump in time, place or direction.
@@ -449,15 +527,18 @@ bool Mixer::State::stretchSamples(const Clip &c, Stretch &st, qint64 from, int n
         // Afresh at `from`: primed with the audio just before, its start
         // delay discarded, so the stream lines up with the clip's clock.
         using RB = RubberBand::RubberBandStretcher;
-        st.stretcher = std::make_unique<RB>(size_t(rate), size_t(ch), RB::OptionProcessRealTime | RB::OptionEngineFiner, 1.0 / speed, 1.0);
+        RB::Options opts = RB::OptionProcessRealTime | RB::OptionEngineFiner;
+        if (ch == 2) opts |= RB::OptionChannelsTogether;
+        st.stretcher = std::make_unique<RB>(size_t(rate), size_t(ch), opts, 1.0 / speed, 1.0);
         st.channels = ch;
         st.reverse = reverse;
         st.speed = speed;
         st.input = start;
         const int pad = int(st.stretcher->getPreferredStartPad());
+        st.stretcher->setMaxProcessSize(size_t(std::max({8192, pad, n, int(st.stretcher->getSamplesRequired())})));
         std::vector<std::vector<float>> planes(static_cast<size_t>(ch));
         if (pad > 0) {
-            read(st.input - pad, pad, planes);
+            if (!read(st.input - pad, pad, planes)) return false;
             std::vector<const float *> in(static_cast<size_t>(ch));
             for (int q = 0; q < ch; ++q) in[size_t(q)] = planes[size_t(q)].data();
             st.stretcher->process(in.data(), size_t(pad), false);
@@ -467,7 +548,7 @@ bool Mixer::State::stretchSamples(const Clip &c, Stretch &st, qint64 from, int n
         while (skip > 0) {
             while (st.stretcher->available() <= 0) {
                 const int need = std::max(256, int(st.stretcher->getSamplesRequired()));
-                read(st.input, need, planes);
+                if (!read(st.input, need, planes)) return false;
                 std::vector<const float *> in(static_cast<size_t>(ch));
                 for (int q = 0; q < ch; ++q) in[size_t(q)] = planes[size_t(q)].data();
                 st.stretcher->process(in.data(), size_t(need), false);
@@ -484,8 +565,7 @@ bool Mixer::State::stretchSamples(const Clip &c, Stretch &st, qint64 from, int n
     while (have < n) {
         while (st.stretcher->available() <= 0) {
             const int need = std::max(256, int(st.stretcher->getSamplesRequired()));
-            read(st.input, need, planes);
-            if (!error->isEmpty()) return false;
+            if (!read(st.input, need, planes)) return false;
             std::vector<const float *> in(static_cast<size_t>(ch));
             for (int q = 0; q < ch; ++q) in[size_t(q)] = planes[size_t(q)].data();
             st.stretcher->process(in.data(), size_t(need), false);
@@ -653,7 +733,7 @@ void Mixer::State::layout(int rate) {
         const bool level = !bypass.contains(QLatin1String("level"));
         if (e.contains("audioTiming")) {
             // A precise sound cut: placed in exact time, each boundary rounded
-            // once to the sample; only its level and pan apply.
+            // once to the sample; level, pan, EQ, channel map and normalise apply.
             AudioTimeline::Time start, in, duration;
             const auto timing = e.value("audioTiming").toMap();
             if (!AudioTimeline::readTime(timing.value("start"), &start) || !AudioTimeline::readTime(timing.value("in"), &in)
@@ -661,9 +741,12 @@ void Mixer::State::layout(int rate) {
                 s.unsupported = name + QStringLiteral(": its precise timing is invalid");
                 return;
             }
+            if (start.ticks < 0 || duration.ticks <= 0) continue;
+            const auto end = AudioTimeline::add(start, duration);
+            if (!end) continue;
             const auto at = [&](AudioTimeline::Time time) { return qint64(std::llround(static_cast<long double>(time.ticks) / time.rate * rate)); };
             c.first = at(start);
-            c.end = c.first + (at(*AudioTimeline::add(start, duration)) - at(start));
+            c.end = c.first + (at(*end) - at(start));
             c.source = at(in);
             c.startFrame = double(c.first) * s.fps / rate;
             c.frames = int(std::ceil(double(c.end - c.first) * s.fps / rate));
@@ -677,6 +760,9 @@ void Mixer::State::layout(int rate) {
                 return;
             }
             c.reverse = speed < 0;
+            c.eq = bypass.contains(QLatin1String("eq")) ? QString() : e.value("eq").toString();
+            c.audioMap = bypass.contains(QLatin1String("audioMap")) ? QString() : e.value("audioMap").toString();
+            c.normalize = !bypass.contains(QLatin1String("normalize")) && e.value("normalize").toBool();
             if (!add(c, nests ? &inner : nullptr, name)) return;
             continue;
         }
@@ -778,28 +864,109 @@ void Mixer::State::layout(int rate) {
     };
     std::unordered_map<int, Chain> oldTracks = std::move(s.trackChains);
     s.trackChains.clear();
-    QSet<int> trackIndexes;
     for (int t = 0; t < timeline.tracks.size(); ++t) {
         const auto track = timeline.tracks[t].toMap();
         const int index = track.value("index", t).toInt();
-        trackIndexes.insert(index);
         const auto old = oldTracks.find(index);
         strip(s.trackChains[index], old == oldTracks.end() ? nullptr : &old->second, track.value("mix").toMap().value("fx").toList());
     }
+    const QVariantList buses = busList(timeline.master);
     std::unordered_map<QString, Chain> oldBuses = std::move(s.busChains);
     s.busChains.clear();
-    QSet<QString> busIds;
-    for (const auto &v : busList(timeline.master)) {
+    for (const auto &v : buses) {
         const auto bus = v.toMap();
         const QString id = bus.value("id").toString();
-        busIds.insert(id);
         const auto old = oldBuses.find(id);
         strip(s.busChains[id], old == oldBuses.end() ? nullptr : &old->second, bus.value("mix").toMap().value("fx").toList());
     }
     strip(s.masterChain, &s.masterChain, timeline.master.value("fx").toList());
-    // Faders of strips that are gone.
-    std::erase_if(s.trackFaders, [&](const auto &kept) { return !trackIndexes.contains(kept.first); });
-    std::erase_if(s.busFaders, [&](const auto &kept) { return !busIds.contains(kept.first); });
+    // Precompute routing topology, bus dependency order, solo sets, and faders.
+    s.routing = {};
+    s.routing.hasTracks = !timeline.tracks.isEmpty();
+    QSet<QString> solo;
+    for (const auto &v : buses) {
+        const auto b = v.toMap();
+        const QString id = b.value("id").toString();
+        s.routing.validBuses.insert(id);
+        if (b.value("mix").toMap().value("solo").toBool()) solo.insert(id);
+    }
+    s.routing.hasBusSolo = !solo.isEmpty();
+    s.routing.soloAncestors = solo;
+    s.routing.soloDownstream = solo;
+    const auto destinations = [](const QVariantMap &m) {
+        QStringList list{m.value("output", "master").toString()};
+        for (const auto &v : m.value("sends").toList())
+            if (!v.toMap().value("bypass").toBool()) list.append(v.toMap().value("bus").toString());
+        return list;
+    };
+    for (int pass = 0; pass < buses.size(); ++pass)
+        for (const auto &v : buses) {
+            const auto b = v.toMap();
+            const QString id = b.value("id").toString();
+            for (const auto &dest : destinations(b.value("mix").toMap())) {
+                if (s.routing.soloAncestors.contains(dest)) s.routing.soloAncestors.insert(id);
+                if (s.routing.soloDownstream.contains(id) && dest != "master") s.routing.soloDownstream.insert(dest);
+            }
+        }
+    const auto parseSends = [](const QVariantMap &mix) {
+        std::vector<RouteSend> out;
+        for (const auto &v : mix.value("sends").toList()) {
+            const auto send = v.toMap();
+            const QString id = send.value("bus").toString();
+            if (!id.isEmpty() && !send.value("bypass").toBool())
+                out.push_back({id, send.value("pre").toBool(), gain(number(send, "level", -100))});
+        }
+        return out;
+    };
+    bool anySolo = false;
+    for (const auto &v : timeline.tracks) anySolo = anySolo || v.toMap().value("solo").toBool();
+    const QVariantMap channelMap = timeline.master.value("channelMap").toMap();
+    s.routing.tracks.reserve(size_t(timeline.tracks.size()));
+    for (int t = 0; t < timeline.tracks.size(); ++t) {
+        const auto track = timeline.tracks[t].toMap();
+        TrackRoute tr;
+        tr.index = track.value("index", t).toInt();
+        tr.mix = track.value("mix").toMap();
+        tr.fader = Fader(tr.mix);
+        tr.output = tr.mix.value("output", "master").toString();
+        tr.sends = parseSends(tr.mix);
+        const QString mapping = channelMap.value(QString::number(tr.index), "stereo").toString();
+        if (mapping != QLatin1String("stereo")) {
+            tr.channelTarget = mapping == "left" ? 0 : mapping == "right" ? 1 : mapping == "center" ? 2 : mapping == "lfe" ? 3
+                               : mapping == "surroundLeft" ? 4 : mapping == "surroundRight" ? 5 : -1;
+        }
+        tr.silenced = track.value("muted").toBool() || (track.value("disabled").toBool() && track.value("audio").toBool())
+                      || (anySolo && !track.value("solo").toBool());
+        s.routing.tracks.push_back(std::move(tr));
+    }
+    QSet<QString> done;
+    s.routing.buses.reserve(size_t(buses.size()));
+    for (int pass = 0; pass < buses.size(); ++pass)
+        for (int b = 0; b < buses.size(); ++b) {
+            const auto bus = buses[b].toMap();
+            const QString id = bus.value("id").toString();
+            if (done.contains(id)) continue;
+            bool waiting = false;
+            for (const auto &v : buses) {
+                const auto other = v.toMap();
+                if (done.contains(other.value("id").toString())) continue;
+                const auto m = other.value("mix").toMap();
+                if (m.value("output") == id) waiting = true;
+                for (const auto &sv : m.value("sends").toList())
+                    if (sv.toMap().value("bus") == id) waiting = true;
+            }
+            if (waiting) continue;
+            BusRoute br;
+            br.id = id;
+            br.mix = bus.value("mix").toMap();
+            br.fader = Fader(br.mix);
+            br.output = br.mix.value("output", "master").toString();
+            br.sends = parseSends(br.mix);
+            br.muted = br.mix.value("muted").toBool();
+            s.routing.buses.push_back(std::move(br));
+            done.insert(id);
+        }
+    s.routing.masterFader = Fader(timeline.master);
     // A crossfade's curve is the outgoing clip's: the clip before, on its track.
     for (Clip &c : s.clips) {
         if (c.mixIn <= 0) continue;
@@ -843,11 +1010,11 @@ void Mixer::recall(const MixMemory &memory) {
 
 bool Mixer::render(qint64 first, int count, int rate, int channels, Samples &out, QString *error, const Taps *taps) {
     auto &s = *d;
-    if (!s.unsupported.isEmpty()) { *error = s.unsupported; return false; }
-    if (rate < 8000 || rate > 384000 || channels < 1 || channels > 8) { *error = QStringLiteral("The sound format is outside what the mixer makes."); return false; }
+    if (!s.unsupported.isEmpty()) { if (error) *error = s.unsupported; return false; }
+    if (rate < 8000 || rate > 384000 || channels < 1 || channels > 8) { if (error) *error = QStringLiteral("The sound format is outside what the mixer makes."); return false; }
     if (rate != s.layoutRate) {
         s.layout(rate);
-        if (!s.unsupported.isEmpty()) { *error = s.unsupported; return false; }
+        if (!s.unsupported.isEmpty()) { if (error) *error = s.unsupported; return false; }
     }
     out.assign(size_t(count) * channels, 0.f);
     ++s.renderCount;
@@ -923,7 +1090,10 @@ bool Mixer::State::segment(qint64 first, int count, int rate, int ch, Samples &o
         const int n = int(to - from);
         if (!c.nested && !c.path.startsWith(QLatin1String("tone:"))) {
             // A picture-only file plays as silence; any other failure is one.
-            if (!s.reader(c.path, c.stream, error, false)) {
+            // Open directly in the direction the clip reads so reversed clips do
+            // not hold an unused forward reader.
+            const bool wantReverse = !c.ramp && !c.segments && c.reverse;
+            if (!s.reader(c.path, c.stream, error, wantReverse)) {
                 if (s.silentSources.contains(c.path)) continue;
                 return false;
             }
@@ -945,26 +1115,27 @@ bool Mixer::State::segment(qint64 first, int count, int rate, int ch, Samples &o
         } else if (c.ramp) {
             if (!s.rampSamples(c, from, n, rate, ch, pcm, error)) return false;
         } else if (c.segments) {
-            // This frame's segment: where it reads and how fast.
+            // This frame's segment: where it reads and how fast. Using the exact
+            // rational segment slope avoids per-frame setTimeRatio() jitter on
+            // fractional rates (23.976 / 29.97 fps) where frameSamples() alternates.
             qint64 frame = qint64(std::floor(double(from) * float(s.fps) / rate));
             while (frameStart(frame + 1, s.fps, rate) <= from) ++frame;
             while (frame > 0 && frameStart(frame, s.fps, rate) > from) --frame;
-            const qint64 frameFirst = frameStart(frame, s.fps, rate);
-            const int m = frameSamples(frame, s.fps, rate);
             const auto point = c.segments->sample(int(c.in + (frame - qint64(std::llround(c.startFrame)))));
-            const double perSample = (point.nextSource - point.source) * c.sourceScale / s.fps * rate / m;
-            if (!point.valid || perSample == 0) {
+            const double slope = (point.nextSource - point.source) * c.sourceScale;
+            if (!point.valid || slope == 0) {
                 pcm = QVector<float>(n * ch, 0.f);  // a hold: silence
                 s.stretches[index].next = -1;
             } else {
-                double at = point.source * c.sourceScale / s.fps * rate + double(from - frameFirst) * perSample;
-                const bool backwards = perSample < 0;
+                const double exactFrameStart = double(frame) * double(rate) / s.fps;
+                double at = point.source * c.sourceScale / s.fps * rate + (double(from) - exactFrameStart) * slope;
+                const bool backwards = slope < 0;
                 if (backwards) {
                     const Source r = s.source(c, error, true);
                     if (!r) return false;
                     at = double(r.sampleCount(rate)) - at;
                 }
-                if (!s.stretchSamples(c, s.stretches[index], from, n, rate, ch, backwards, at, std::abs(perSample), pcm, error)) return false;
+                if (!s.stretchSamples(c, s.stretches[index], from, n, rate, ch, backwards, at, std::abs(slope), pcm, error)) return false;
             }
         } else if (c.stretch != 1) {
             if (!s.stretchSamples(c, s.stretches[index], from, n, rate, ch, c.reverse,
@@ -976,14 +1147,17 @@ bool Mixer::State::segment(qint64 first, int count, int rate, int ch, Samples &o
             pcm = r.read(c.source + (from - c.first), n, rate, ch, error);
         }
         if (pcm.size() != n * ch) {
-            if (error->isEmpty()) *error = QStringLiteral("The sound of %1 could not be read.").arg(QFileInfo(c.path).fileName());
+            if (error && error->isEmpty()) *error = QStringLiteral("The sound of %1 could not be read.").arg(QFileInfo(c.path).fileName());
             return false;
         }
+        // Apply channel map before level/pan/EQ so single-channel mics mapped
+        // via "left"/"right" can be panned and equalised cleanly.
+        applyAudioMap(pcm.data(), n, ch, c.audioMap);
         const double g0 = gain(c.db);
         for (int i = 0; i < n; ++i) {
             // Clip-relative frame of this sample, for keyframes and fades.
             const double frame = double(from - c.first + i) * s.fps / rate;
-            double g = c.keys ? gain(c.keys->at(frame)) : g0;
+            double g = c.keys ? gain(c.keys->at(frame - c.mixIn)) : g0;
             // A shaped fade reaches its end at its last frame's start (as the
             // fade curves always have); the default dB fade spans every frame
             // of the fade, ending as its last frame ends.
@@ -1014,15 +1188,6 @@ bool Mixer::State::segment(qint64 first, int count, int rate, int ch, Samples &o
             s.run(s.clipChains[index], own, from, n, ch, rate);
             std::copy(own.begin(), own.end(), pcm.begin());
         }
-        // Its channel map: the two sides folded, swapped, or one on both.
-        if (!c.audioMap.isEmpty() && ch >= 2)
-            for (int i = 0; i < n; ++i) {
-                float &l = pcm[i * ch], &r = pcm[i * ch + 1];
-                if (c.audioMap == QLatin1String("mono")) l = r = (l + r) / 2;
-                else if (c.audioMap == QLatin1String("swap")) std::swap(l, r);
-                else if (c.audioMap == QLatin1String("left")) r = l;
-                else if (c.audioMap == QLatin1String("right")) l = r;
-            }
         if (c.normalize) {
             const double g = s.normalization(c, rate, error);
             if (!std::isfinite(g)) return false;
@@ -1035,76 +1200,43 @@ bool Mixer::State::segment(qint64 first, int count, int rate, int ch, Samples &o
     }
 
     // Routing: each track's fader, then outputs and sends to buses and the
-    // master, as the mix maps say; buses in dependency order.
+    // master, using the topology and order precomputed in layout().
     const double pos = double(first) * s.fps / rate;  // the block's first sample, in timeline frames
-    const QVariantList buses = busList(s.timeline.master);
-    QHash<QString, int> ids;
-    for (int b = 0; b < buses.size(); ++b) ids[buses[b].toMap().value("id").toString()] = b;
-    QSet<QString> solo, ancestors, downstream;
-    for (const auto &v : buses)
-        if (v.toMap().value("mix").toMap().value("solo").toBool()) solo.insert(v.toMap().value("id").toString());
-    ancestors = downstream = solo;
-    const auto destinations = [](const QVariantMap &m) {
-        QStringList list{m.value("output", "master").toString()};
-        for (const auto &v : m.value("sends").toList())
-            if (!v.toMap().value("bypass").toBool()) list.append(v.toMap().value("bus").toString());
-        return list;
-    };
-    for (int pass = 0; pass < buses.size(); ++pass)
-        for (const auto &v : buses) {
-            const auto b = v.toMap();
-            const QString id = b.value("id").toString();
-            for (const auto &dest : destinations(b.value("mix").toMap())) {
-                if (ancestors.contains(dest)) ancestors.insert(id);
-                if (downstream.contains(id) && dest != "master") downstream.insert(dest);
-            }
-        }
-    QHash<QString, Samples> pending;
-    QString sourceBus;
-    const auto add = [&](const QString &dest, const Samples &data, double amount) {
-        if (!solo.isEmpty() && !ancestors.contains(dest) && !downstream.contains(sourceBus)) return;
-        Samples *into = &out;
-        if (!dest.isEmpty() && dest != "master") {
-            if (!ids.contains(dest)) return;
-            into = &pending[dest];
-            if (into->empty()) into->assign(out.size(), 0.f);
-        }
-        for (size_t i = 0; i < std::min(into->size(), data.size()); ++i) (*into)[i] += float(data[i] * amount);
-    };
-    const auto route = [&](const QVariantMap &mix, const Samples &pre, const Samples &post) {
-        add(mix.value("output", "master").toString(), post, 1);
-        for (const auto &v : mix.value("sends").toList()) {
-            const auto send = v.toMap();
-            const QString id = send.value("bus").toString();
-            if (!id.isEmpty() && !send.value("bypass").toBool())
-                add(id, send.value("pre").toBool() ? pre : post, gain(number(send, "level", -100)));
-        }
-    };
-    if (s.timeline.tracks.isEmpty()) {
+    if (!s.routing.hasTracks) {
         // A compound's clips: summed as they are, no tracks, no master.
         for (auto it = tracks.cbegin(); it != tracks.cend(); ++it)
             for (size_t i = 0; i < out.size(); ++i) out[i] += it.value()[i];
         return true;
     }
-    bool anySolo = false;
-    for (const auto &v : s.timeline.tracks) anySolo = anySolo || v.toMap().value("solo").toBool();
-    for (int t = 0; t < s.timeline.tracks.size(); ++t) {
-        const auto track = s.timeline.tracks[t].toMap();
-        const int index = track.value("index", t).toInt();
-        const auto mix = track.value("mix").toMap();
-        Samples pre = tracks.value(index);
+    QHash<QString, Samples> pending;
+    QString sourceBus;
+    const auto add = [&](const QString &dest, const Samples &data, double amount) {
+        if (s.routing.hasBusSolo && !s.routing.soloAncestors.contains(dest) && !s.routing.soloDownstream.contains(sourceBus)) return;
+        Samples *into = &out;
+        if (!dest.isEmpty() && dest != QLatin1String("master")) {
+            if (!s.routing.validBuses.contains(dest)) return;
+            into = &pending[dest];
+            if (into->empty()) into->assign(out.size(), 0.f);
+        }
+        for (size_t i = 0; i < std::min(into->size(), data.size()); ++i) (*into)[i] += float(data[i] * amount);
+    };
+    const auto route = [&](const QString &output, const std::vector<RouteSend> &sends, const Samples &pre, const Samples &post) {
+        add(output, post, 1);
+        for (const RouteSend &send : sends)
+            add(send.bus, send.pre ? pre : post, send.amount);
+    };
+    for (const TrackRoute &tr : s.routing.tracks) {
+        Samples pre = tracks.value(tr.index);
         if (pre.empty()) pre.assign(out.size(), 0.f);
-        if (taps && taps->stage) taps->stage(index, 0, pre, ch, rate);
-        s.run(s.trackChains[index], pre, first, count, ch, rate);
-        if (taps && taps->stage) taps->stage(index, 1, pre, ch, rate);
+        if (taps && taps->stage) taps->stage(tr.index, 0, pre, ch, rate);
+        s.run(s.trackChains[tr.index], pre, first, count, ch, rate);
+        if (taps && taps->stage) taps->stage(tr.index, 1, pre, ch, rate);
         Samples post = pre;
-        faderOf(s.trackFaders, index, mix).run(post, ch, rate, s.fps, pos);
-        if (taps && taps->stage) taps->stage(index, 2, post, ch, rate);
+        tr.fader.run(post, ch, rate, s.fps, pos);
+        if (taps && taps->stage) taps->stage(tr.index, 2, post, ch, rate);
         // The delivery's channel map: the track folded to mono on one channel.
-        const QString mapping = s.timeline.master.value("channelMap").toMap().value(QString::number(index), "stereo").toString();
-        if (mapping != QLatin1String("stereo")) {
-            const int target = mapping == "left" ? 0 : mapping == "right" ? 1 : mapping == "center" ? 2 : mapping == "lfe" ? 3
-                               : mapping == "surroundLeft" ? 4 : mapping == "surroundRight" ? 5 : -1;
+        if (tr.channelTarget != -2) {
+            const int target = tr.channelTarget;
             const auto mapped = [&](Samples &d) {
                 for (int i = 0; i < count; ++i) {
                     const float mono = ch >= 2 ? (d[size_t(i) * ch] + d[size_t(i) * ch + 1]) * .5f : d[size_t(i) * ch];
@@ -1114,46 +1246,27 @@ bool Mixer::State::segment(qint64 first, int count, int rate, int ch, Samples &o
             mapped(pre);
             mapped(post);
         }
-        if (taps && taps->route) taps->route(index, QString(), post, ch, rate, mix, s.trackChains[index].reductions);
-        if (track.value("muted").toBool() || (track.value("disabled").toBool() && track.value("audio").toBool())
-            || (anySolo && !track.value("solo").toBool())) {
+        if (taps && taps->route) taps->route(tr.index, QString(), post, ch, rate, tr.mix, s.trackChains[tr.index].reductions);
+        if (tr.silenced) {
             std::fill(pre.begin(), pre.end(), 0.f);
             std::fill(post.begin(), post.end(), 0.f);
         }
-        route(mix, pre, post);
+        route(tr.output, tr.sends, pre, post);
     }
-    QSet<QString> done;
-    for (int pass = 0; pass < buses.size(); ++pass)
-        for (int b = 0; b < buses.size(); ++b) {
-            const auto bus = buses[b].toMap();
-            const QString id = bus.value("id").toString();
-            if (done.contains(id)) continue;
-            bool waiting = false;
-            for (const auto &v : buses) {
-                const auto other = v.toMap();
-                if (done.contains(other.value("id").toString())) continue;
-                const auto m = other.value("mix").toMap();
-                if (m.value("output") == id) waiting = true;
-                for (const auto &sv : m.value("sends").toList())
-                    if (sv.toMap().value("bus") == id) waiting = true;
-            }
-            if (waiting) continue;
-            Samples pre = pending.value(id);
-            if (pre.empty()) pre.assign(out.size(), 0.f);
-            s.run(s.busChains[id], pre, first, count, ch, rate);
-            const auto mix = bus.value("mix").toMap();
-            if (mix.value("muted").toBool()) std::fill(pre.begin(), pre.end(), 0.f);
-            Samples post = pre;
-            faderOf(s.busFaders, id, mix).run(post, ch, rate, s.fps, pos);
-            if (taps && taps->route) taps->route(-1, id, post, ch, rate, mix, s.busChains[id].reductions);
-            sourceBus = id;
-            route(mix, pre, post);
-            done.insert(id);
-        }
+    for (const BusRoute &br : s.routing.buses) {
+        Samples pre = pending.value(br.id);
+        if (pre.empty()) pre.assign(out.size(), 0.f);
+        s.run(s.busChains[br.id], pre, first, count, ch, rate);
+        if (br.muted) std::fill(pre.begin(), pre.end(), 0.f);
+        Samples post = pre;
+        br.fader.run(post, ch, rate, s.fps, pos);
+        if (taps && taps->route) taps->route(-1, br.id, post, ch, rate, br.mix, s.busChains[br.id].reductions);
+        sourceBus = br.id;
+        route(br.output, br.sends, pre, post);
+    }
     // The master's inserts, then its fader.
     s.run(s.masterChain, out, first, count, ch, rate);
-    if (s.masterFader.first != s.timeline.master) s.masterFader = {s.timeline.master, Fader(s.timeline.master)};
-    s.masterFader.second.run(out, ch, rate, s.fps, pos);
+    s.routing.masterFader.run(out, ch, rate, s.fps, pos);
     if (taps && taps->route) taps->route(-2, QStringLiteral("master"), out, ch, rate, {}, s.masterChain.reductions);
     return true;
 }

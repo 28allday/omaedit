@@ -128,7 +128,12 @@ struct Encoded {
 // Destinations being written by the clips of one batch. Two clips that would
 // make the same file take turns, so the second finds the first's file and is
 // answered as it would be had they run one after the other.
-struct Claims { QMutex mutex; QWaitCondition freed; QSet<QString> busy; };
+struct Claims {
+    QMutex mutex;
+    QWaitCondition freed;
+    QSet<QString> busy;
+    QHash<QString, QString> legacyOwners;
+};
 class Claim {
 public:
     Claim(Claims &claims, const QString &path) : m_claims(claims), m_path(path) {
@@ -141,6 +146,38 @@ private:
     Q_DISABLE_COPY(Claim)
     Claims &m_claims; QString m_path;
 };
+// Fast content fingerprint stored in the proxy's container comment so distinct
+// clips sharing a basename are never mistaken for one another, while identical
+// copies still share one proxy.
+QString proxySourceTag(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const qint64 size = file.size();
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(QByteArray::number(size) + '\0');
+    constexpr qint64 kSample = 65536;
+    hash.addData(file.read(kSample));
+    if (size > kSample) {
+        const qint64 middle = qMax(kSample, size / 2 - kSample / 2);
+        if (file.seek(middle)) hash.addData(file.read(kSample));
+    }
+    if (size > kSample * 2) {
+        if (file.seek(size - kSample)) hash.addData(file.read(kSample));
+    }
+    return QStringLiteral("omaedit-source:") + QString::fromLatin1(hash.result().toHex().left(24));
+}
+QString disambiguatedProxyName(const QString &name, const QString &suffixTag, int attempt) {
+    const QFileInfo fi(name);
+    const QString ext = fi.suffix();
+    QString base = fi.completeBaseName();
+    const QString tag = attempt == 0 ? suffixTag : suffixTag + QLatin1Char('_') + QString::number(attempt + 1);
+    const QString proxySuffix = QStringLiteral("_proxy");
+    if (base.endsWith(proxySuffix))
+        base = base.left(base.size() - proxySuffix.size()) + QLatin1Char('_') + tag + proxySuffix;
+    else
+        base += QLatin1Char('_') + tag;
+    return ext.isEmpty() ? base : base + QLatin1Char('.') + ext;
+}
 // A tool process works behind everything else on the machine: it may use every
 // core, and playback, the window and the editor's own work still come first.
 // (Lowest scheduling priority instead of a cap on its threads.)
@@ -294,18 +331,54 @@ Encoded encodeProxy(const EncodeJob &job) {
     const QString folder = options.value("destination").toString();
     const QString name = safeName(path, options.value("pattern", "{name}_proxy").toString(), i+1, preset.startsWith("prores") ? "mov" : "mp4");
     if (folder.isEmpty() || name.isEmpty() || !QDir().mkpath(folder)) { failed(MediaTasks::tr("Choose a writable proxy folder and a valid naming pattern.")); return out; }
-    const QString destination = QDir(folder).absoluteFilePath(name); row.insert("destination", destination);
-    const Claim claim(claims, destination);
-    if (QFileInfo::exists(destination)) {
+    const QString sourceTag = proxySourceTag(path);
+    const QString shortTag = sourceTag.size() >= 23
+        ? sourceTag.mid(15, 8)
+        : QString::fromLatin1(QCryptographicHash::hash(QFileInfo(path).canonicalFilePath().toUtf8(), QCryptographicHash::Sha256).toHex().left(8));
+    QString destination = QDir(folder).absoluteFilePath(name);
+    std::unique_ptr<Claim> claim;
+    for (int disambig = 0;; ++disambig) {
+        row.insert("destination", destination);
+        claim = std::make_unique<Claim>(claims, destination);
+        if (!QFileInfo::exists(destination)) break;
         // Made before (another project with the same clip, or an earlier
         // run): a proxy that fits its original is used as it is.
         const QVariantMap kept = probeMedia(destination, nullptr);
-        if (kept.value("hasVideo").toBool() && kept.value("duration").toInt() == original.value("duration").toInt()
-            && std::abs(kept.value("fps").toDouble() - original.value("fps").toDouble()) <= 0.001) {
-            row["encoder"] = QString();
-            row["message"] = MediaTasks::tr("Used the proxy already in the folder.");
-            out.destination = destination;
-            out.done = true; return out;
+        const bool timingMatches = kept.value("hasVideo").toBool()
+            && kept.value("duration").toInt() == original.value("duration").toInt()
+            && std::abs(kept.value("fps").toDouble() - original.value("fps").toDouble()) <= 0.001;
+        const QString comment = kept.value("containerTags").toMap().value("comment").toString();
+        const bool tagged = comment.startsWith(QStringLiteral("omaedit-source:"));
+        bool ownedByOtherProxy = false;
+        if (tagged) {
+            if (!sourceTag.isEmpty() && comment == sourceTag && timingMatches) {
+                row["encoder"] = QString();
+                row["message"] = MediaTasks::tr("Used the proxy already in the folder.");
+                out.destination = std::move(destination);
+                out.done = true; return out;
+            }
+            ownedByOtherProxy = true;
+        } else if (timingMatches) {
+            // Legacy untagged proxy: reuse only if no different clip in this batch already claimed it.
+            if (!sourceTag.isEmpty()) {
+                QMutexLocker lock(&claims.mutex);
+                const auto owner = claims.legacyOwners.constFind(destination);
+                if (owner != claims.legacyOwners.constEnd() && *owner != sourceTag)
+                    ownedByOtherProxy = true;
+                else
+                    claims.legacyOwners.insert(destination, sourceTag);
+            }
+            if (!ownedByOtherProxy) {
+                row["encoder"] = QString();
+                row["message"] = MediaTasks::tr("Used the proxy already in the folder.");
+                out.destination = std::move(destination);
+                out.done = true; return out;
+            }
+        }
+        if (ownedByOtherProxy && disambig < 64) {
+            claim.reset();
+            destination = QDir(folder).absoluteFilePath(disambiguatedProxyName(name, shortTag, disambig));
+            continue;
         }
         failed(MediaTasks::tr("Another file with this proxy's name is in the folder and does not match the clip. Choose a different name or folder."));
         return out;
@@ -337,36 +410,46 @@ Encoded encodeProxy(const EncodeJob &job) {
             args << "-c:a" << "pcm_s16le";
         } else args << "-c:v" << "libx264" << "-preset" << "veryfast" << "-crf" << "20" << "-pix_fmt" << "yuv420p" << "-c:a" << "aac" << "-b:a" << "128k" << "-movflags" << "+faststart";
         if (raw) args << "-color_primaries" << "bt709" << "-color_trc" << "bt709" << "-colorspace" << "bt709";
+        if (!sourceTag.isEmpty()) args << "-metadata" << QStringLiteral("comment=%1").arg(sourceTag);
         args << "-threads" << threads << "-progress" << "pipe:1" << stage.fileName();
+        // One RAW clip is developed at a time: its decoder is not known to be
+        // safe beside another of its kind. Acquire before spawning ffmpeg so
+        // waiting clips do not hold idle encoder processes or GPU contexts.
+        static QBasicMutex oneRaw;
+        std::unique_lock<QBasicMutex> developing(oneRaw, std::defer_lock);
+        if (raw) {
+            developing.lock();
+            if (stop->load()) break;
+        }
         QProcess process; runsBehind(process); process.start("ffmpeg", args);
         if (!process.waitForStarted(5000)) { log = process.errorString().toUtf8(); break; }
         log.clear();
         ToolShare share(job.yielding); share.follow(process);
         if (raw) {
-            // One RAW clip is developed at a time: its decoder is not known to be
-            // safe beside another of its kind.
-            static QBasicMutex oneRaw; QMutexLocker developing(&oneRaw);
-            NativeVideo decoder; QString problem;
-            bool decoded=decoder.open(path,&problem);
-            const int frames=original.value("duration").toInt();
-            for (int frame=0;decoded && frame<frames && !stop->load();++frame) {
-                const auto linear=decoder.frame(frame/original.value("fps").toDouble(),rawSettings,&problem);
-                auto pixels=RawPixels::display(linear.scaled(rawWidth,rawHeight,Qt::IgnoreAspectRatio,Qt::SmoothTransformation),true);
-                if (pixels.isNull() || process.state()!=QProcess::Running) { decoded=false; break; }
-                decoded=process.write(reinterpret_cast<const char *>(pixels.constBits()),pixels.sizeInBytes())==pixels.sizeInBytes();
-                QElapsedTimer blocked; blocked.start();
-                while (decoded && process.bytesToWrite()>0 && !stop->load()) {
-                    process.waitForBytesWritten(100); share.follow(process);
-                    log+=process.readAllStandardError(); log=log.right(12000); process.readAllStandardOutput();
-                    if (process.state()!=QProcess::Running || blocked.elapsed()>30000) { decoded=false; break; }
+            {
+                NativeVideo decoder; QString problem;
+                bool decoded=decoder.open(path,&problem);
+                const int frames=original.value("duration").toInt();
+                for (int frame=0;decoded && frame<frames && !stop->load();++frame) {
+                    const auto linear=decoder.frame(frame/original.value("fps").toDouble(),rawSettings,&problem);
+                    auto pixels=RawPixels::display(linear.scaled(rawWidth,rawHeight,Qt::IgnoreAspectRatio,Qt::SmoothTransformation),true);
+                    if (pixels.isNull() || process.state()!=QProcess::Running) { decoded=false; break; }
+                    decoded=process.write(reinterpret_cast<const char *>(pixels.constBits()),pixels.sizeInBytes())==pixels.sizeInBytes();
+                    QElapsedTimer blocked; blocked.start();
+                    while (decoded && process.bytesToWrite()>0 && !stop->load()) {
+                        process.waitForBytesWritten(100); share.follow(process);
+                        log+=process.readAllStandardError(); log=log.right(12000); process.readAllStandardOutput();
+                        if (process.state()!=QProcess::Running || blocked.elapsed()>30000) { decoded=false; break; }
+                    }
+                    part(double(frame+1)/qMax(1,frames));
                 }
-                part(double(frame+1)/qMax(1,frames));
+                if (!decoded || stop->load()) {
+                    process.kill(); process.waitForFinished(5000);
+                    if (!problem.isEmpty()) log+=problem.toUtf8();
+                }
+                process.closeWriteChannel();
             }
-            if (!decoded || stop->load()) {
-                process.kill(); process.waitForFinished(5000);
-                if (!problem.isEmpty()) log+=problem.toUtf8();
-            }
-            process.closeWriteChannel();
+            developing.unlock();
         }
         while (process.state()!=QProcess::NotRunning && !process.waitForFinished(100)) {
             share.follow(process);
@@ -395,7 +478,7 @@ Encoded encodeProxy(const EncodeJob &job) {
         || std::abs(proxy.value("fps").toDouble() - original.value("fps").toDouble()) > 0.001) { failed(MediaTasks::tr("Proxy frame count or frame rate differs from its original.")); return out; }
     if (!QFile::rename(stage.fileName(), destination)) { failed(MediaTasks::tr("Could not publish the proxy file.")); return out; }
     stage.setAutoRemove(false);
-    out.destination = destination;
+    out.destination = std::move(destination);
     out.done = true; return out;
 }
 QString csvCell(QString text) { text.replace('"', "\"\""); return QLatin1Char('"') + text + QLatin1Char('"'); }

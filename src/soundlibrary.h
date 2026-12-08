@@ -108,6 +108,7 @@ private:
 
     QVariantList m_items;
     QStringList m_folders;
+    QStringList m_filedPaths;    // session file paths added while folder scanning is off
     QVariantList m_collections;
     QVariantMap m_overrides;     // path → category
     QSet<QString> m_favorites;

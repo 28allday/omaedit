@@ -22,8 +22,10 @@
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QJsonDocument>
 #include <QHash>
 #include <QLockFile>
@@ -189,6 +191,7 @@ bool affected(const QVariantMap &e, bool upperAndNotHiding) {
     if (!off.contains("lens") && (differs("lensK1") || differs("lensK2"))) return true;
     if (!off.contains("stab") && !e.value("stab").toMap().isEmpty()) return true;
     if (!off.contains("opacity") && (differs("opacity", 1) || !e.value("opacityKf").toList().isEmpty())) return true;
+    if (!off.contains("effects") && render::hasActiveEffects(e.value("videoEffects").toList())) return true;
     const auto source = e.value("sourceMeta").toMap();
     return differs("fadeIn") || differs("fadeOut") || differs("mixIn") || differs("mixOut")
         || differs("speed", 1) || !e.value("editKeys").toMap().isEmpty()
@@ -578,10 +581,22 @@ PreviewRenderCache::~PreviewRenderCache() {
         m_last.reset();
         m_watched.reset();
         m_pending.reset();
+        wakeWatcherLocked();
     }
     m_wake.notify_all();
     if (m_thread) m_thread->wait();
     if (m_watcher) m_watcher->wait();
+}
+void PreviewRenderCache::wakeWatcherLocked() {
+    if (!m_watchAgent) return;
+    QMetaObject::invokeMethod(m_watchAgent, [this] {
+        std::function<void()> fn;
+        {
+            std::lock_guard lock(m_mutex);
+            fn = m_watchSync;
+        }
+        if (fn) fn();
+    }, Qt::QueuedConnection);
 }
 // A render that is over leaves with the worker thread, which removes its
 // folder of frames: never on the caller's thread, which serves the viewer.
@@ -614,6 +629,11 @@ void PreviewRenderCache::invalidate() {
         std::lock_guard lock(m_mutex);
         m_watched.reset();
         m_pending.reset();
+        wakeWatcherLocked();
+    }
+    {
+        std::lock_guard codedLock(m_codedMutex);
+        if (m_coded) m_coded->readers.clear();
     }
     m_wake.notify_all();
     m_poll.stop();
@@ -650,8 +670,8 @@ void PreviewRenderCache::begin(const QVariantMap &snapshot, int playhead, const 
     {
         std::lock_guard lock(m_mutex);
         m_watched = job;
-        m_watchNow = true;
         m_pending = std::move(job);
+        wakeWatcherLocked();
     }
     if (!m_thread) {
         m_thread.reset(QThread::create([this] { run(); }));
@@ -711,42 +731,116 @@ bool PreviewRenderCache::dependenciesMoved(Job &job) {
     }
     return now != job.facts;
 }
-// Four times a second, on a thread of its own: every file the current render
-// depends on is looked at (several questions of the file system each, which
-// a slow or sleeping disk can take its time over), and the owner told when
-// one has changed. The owner's thread serves the viewer and asks nothing.
+// On a thread of its own: watches every file the current render depends on
+// via QFileSystemWatcher (with a slow fallback timer for filesystems or watch
+// limits that do not deliver events), and tells the owner when one changes.
+// The owner's thread serves the viewer and asks nothing.
 void PreviewRenderCache::watch() {
-    for (;;) {
-        std::shared_ptr<Job> job;
-        {
-            std::unique_lock lock(m_mutex);
-            // (At once for a render just begun: its files are read as they
-            // were when it began, before anything can change them.)
-            m_wake.wait_for(lock, std::chrono::milliseconds(250), [&] { return m_stopping || m_watchNow; });
-            if (m_stopping) return;
-            m_watchNow = false;
-            job = m_watched;
+    QFileSystemWatcher watcher;
+    QTimer fallback;
+    QEventLoop loop;
+    std::shared_ptr<Job> active;
+    bool stop = false;
+
+    const auto clearWatches = [&] {
+        fallback.stop();
+        if (const QStringList files = watcher.files(); !files.isEmpty()) watcher.removePaths(files);
+        if (const QStringList dirs = watcher.directories(); !dirs.isEmpty()) watcher.removePaths(dirs);
+    };
+    const auto addWatches = [&] {
+        if (!active || active->paths.isEmpty()) return;
+        QSet<QString> watchFiles, watchDirs;
+        for (const QString &p : std::as_const(active->paths)) {
+            const QFileInfo fi(p);
+            if (fi.exists()) {
+                watchFiles.insert(p);
+                const QString canon = fi.canonicalFilePath();
+                if (!canon.isEmpty() && canon != p && QFileInfo::exists(canon))
+                    watchFiles.insert(canon);
+            }
+            const QString parent = fi.absolutePath();
+            if (!parent.isEmpty() && QFileInfo(parent).isDir())
+                watchDirs.insert(parent);
         }
-        if (!job) continue;
-        if (dependenciesMoved(*job)) {
+        bool allWatched = true;
+        if (!watchFiles.isEmpty() && !watcher.addPaths(watchFiles.values()).isEmpty()) allWatched = false;
+        if (!watchDirs.isEmpty() && !watcher.addPaths(watchDirs.values()).isEmpty()) allWatched = false;
+        fallback.start(allWatched ? 10000 : 2000);
+    };
+    const auto check = [&](bool fromDir) {
+        if (!active) return;
+        if (dependenciesMoved(*active)) {
+            std::shared_ptr<Job> moved = std::move(active);
+            clearWatches();
             {
                 std::lock_guard lock(m_mutex);
-                if (m_watched == job) m_watched.reset();  // said once
+                if (m_watched == moved) m_watched.reset();  // said once
             }
             // (Known to the owner by its address only: the render itself is
             // let go of here and by the worker, never on the owner's thread.)
-            QMetaObject::invokeMethod(this, [this, which = job.get()] {
+            QMetaObject::invokeMethod(this, [this, which = moved.get()] {
                 if (m_current.get() != which) return;
                 invalidate();
                 emit dependenciesChanged();
             }, Qt::QueuedConnection);
+            return;
         }
-        // (If this is the last hold on a render that is over, its folder goes here.)
+        if (fromDir) {
+            // Re-attach any watched file that was replaced via rename.
+            const QStringList currentFiles = watcher.files();
+            for (const QString &p : std::as_const(active->paths))
+                if (QFileInfo::exists(p) && !currentFiles.contains(p)) watcher.addPath(p);
+        }
+    };
+    const auto sync = [&] {
+        std::shared_ptr<Job> job;
+        {
+            std::lock_guard lock(m_mutex);
+            stop = m_stopping;
+            job = m_watched;
+        }
+        if (stop) {
+            clearWatches();
+            active.reset();
+            loop.quit();
+            return;
+        }
+        if (job == active) return;
+        clearWatches();
+        active = std::move(job);
+        if (!active) return;
+        // Install watches before reading/checking file facts so no change between
+        // the initial snapshot and watch registration can be missed.
+        addWatches();
+        check(false);
+    };
+
+    QObject::connect(&watcher, &QFileSystemWatcher::fileChanged, &watcher, [&] { check(false); });
+    QObject::connect(&watcher, &QFileSystemWatcher::directoryChanged, &watcher, [&] { check(true); });
+    QObject::connect(&fallback, &QTimer::timeout, &watcher, [&] { check(false); });
+
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_stopping) return;
+        m_watchAgent = &watcher;
+        m_watchSync = sync;
+    }
+    sync();
+    if (!stop) loop.exec();
+    {
+        std::lock_guard lock(m_mutex);
+        m_watchAgent = nullptr;
+        m_watchSync = {};
     }
 }
 void PreviewRenderCache::poll() {
     const auto row = status();
     if (row != m_lastStatus) { m_lastStatus = row; emit changed(row); }
+    const QString state = row.value(QStringLiteral("state")).toString();
+    if (state == QLatin1String("completed") || state == QLatin1String("failed")
+        || state == QLatin1String("partial") || state == QLatin1String("cancelled")
+        || state == QLatin1String("idle"))
+        m_poll.stop();
 }
 QImage PreviewRenderCache::image(int frame) {
     const auto job = m_current;
@@ -807,7 +901,9 @@ bool PreviewRenderCache::loadCoded(const QString &path, int *width, int *height,
     if (!m_coded) m_coded = std::make_unique<Coded>();
     Coded &c = *m_coded;
     QString why;
-    const QByteArray key = QCryptographicHash::hash(choice + QByteArray::number(codecId) + extradata, QCryptographicHash::Sha1);
+    const QByteArray key = QCryptographicHash::hash(
+        choice + ':' + QByteArray::number(codecId) + ':' + QByteArray::number(w) + 'x' + QByteArray::number(h) + ':' + extradata,
+        QCryptographicHash::Sha1);
     auto &reader = c.readers[key];
     if (!reader) {
         reader = std::make_unique<render::cachecodec::Reader>();
@@ -991,10 +1087,13 @@ void PreviewRenderCache::run() {
             return !m_stopping && !job->cancelled;
         };
         const auto fail = [&](const QString &message, const QString &state = QStringLiteral("failed")) {
-            std::lock_guard lock(job->mutex);
-            if (job->cancelled) return;
-            job->error = message;
-            job->state = state;
+            {
+                std::lock_guard lock(job->mutex);
+                if (job->cancelled) return;
+                job->error = message;
+                job->state = state;
+            }
+            QMetaObject::invokeMethod(this, &PreviewRenderCache::poll, Qt::QueuedConnection);
         };
         if (!usable()) continue;
         if (!QDir().mkpath(job->root)) { fail(tr("The playback cache folder is not writable.")); continue; }
@@ -1069,7 +1168,8 @@ void PreviewRenderCache::run() {
             const auto factsOfJob = [](Job &j) { std::lock_guard lock(j.mutex); return j.facts; };
             const QByteArray mine = settingsMark(job->snapshot, factsOfJob(*job), job->processing);
             QHash<int, QByteArray> wanted; // made when first needed
-            for (std::shared_ptr<Job> old = job->previous; old; old = old->previous) {
+            bool limitReached = false;
+            for (std::shared_ptr<Job> old = job->previous; old && !limitReached; old = old->previous) {
                 if (!old->directory || old->ready.isEmpty() || old->codec.toMap() != job->codec.toMap() || old->frameTags != job->frameTags
                     || settingsMark(old->snapshot, factsOfJob(*old), old->processing) != mine)
                     continue;
@@ -1091,7 +1191,15 @@ void PreviewRenderCache::run() {
                         continue;
                     const qint64 bytes = QFileInfo(to).size();
                     std::lock_guard lock(job->mutex);
-                    if (job->bytes + bytes > job->limit || job->ready.size() >= 100000) { QFile::remove(to); break; }
+                    if (job->bytes + bytes > job->limit || job->ready.size() >= 100000) {
+                        QFile::remove(to);
+                        if (!job->cancelled) {
+                            job->state = QStringLiteral("partial");
+                            job->error = tr("Playback cache limit reached. Completed frames remain available; increase the limit in Playback preferences to render more.");
+                        }
+                        limitReached = true;
+                        break;
+                    }
                     job->ready.insert(it.key(), to);
                     if (const auto took = old->madeMs.constFind(found.value()); took != old->madeMs.cend()) job->madeMs.insert(it.key(), took.value());
                     job->bytes += bytes;
@@ -1100,6 +1208,10 @@ void PreviewRenderCache::run() {
                 }
             }
             job->previous.reset(); // the old folders go with their last holder
+            if (limitReached) {
+                QMetaObject::invokeMethod(this, &PreviewRenderCache::poll, Qt::QueuedConnection);
+                continue;
+            }
         }
         std::vector<int> order;
         for (const auto &span : ahead)
@@ -1270,5 +1382,6 @@ void PreviewRenderCache::run() {
         for (auto &helper : helpers) helper->wait();
         const bool done = !stopped;
         if (done) { std::lock_guard lock(job->mutex); if (!job->cancelled) job->state = "completed"; }
+        QMetaObject::invokeMethod(this, &PreviewRenderCache::poll, Qt::QueuedConnection);
     }
 }

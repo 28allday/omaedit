@@ -348,7 +348,7 @@ Rectangle {
             }
         }
         C.MenuSeparator { visible: root.presets.length > 0 }
-        C.Menu {
+        ContextMenu {
             title: qsTr("Delete Preset")
             enabled: root.presets.length > 0
             Repeater {

@@ -233,7 +233,7 @@ Item {
                 ctx.beginPath()
                 ctx.moveTo(0, pts[0].y)
                 for (var i = 0; i < pts.length; ++i) ctx.lineTo(pts[i].x, pts[i].y)
-                ctx.lineTo(width, pts[pts.length - 1].y)
+                ctx.lineTo(root.width, pts[pts.length - 1].y)
                 ctx.stroke()
                 if (root.kf.length > 0) {
                     ctx.fillStyle = String(Theme.automationPoint)
@@ -365,7 +365,7 @@ Item {
                     ctx.beginPath()
                     ctx.moveTo(0, root.yFor(points[0].db))
                     for (var i = 0; i < points.length; ++i) ctx.lineTo(points[i].frame * root.fpx, root.yFor(points[i].db))
-                    ctx.lineTo(width, root.yFor(points[points.length - 1].db))
+                    ctx.lineTo(root.width, root.yFor(points[points.length - 1].db))
                     ctx.stroke()
                 }
             }

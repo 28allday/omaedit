@@ -123,33 +123,65 @@ bool Timeline::detachPrimarySound() {
     return changed;
 }
 
-// The same for a picture on a video track above V1: its sound goes
-// to an audio track below the video, linked to it, so every sound
-// in the timeline stacks under the pictures.
+// The same for pictures on video tracks above V1: their sound goes to audio
+// tracks below the video, linked to them, batched into one rebuild so detaching
+// many upper-track clips stays O(N) instead of rebuilding once per clip.
 bool Timeline::detachUpperTrackSound() {
-    bool changed = false;
-    for (bool again = true; again;) {
-        again = false;
-        for (const QVariant &v : entries()) {
-            const QVariantMap m = v.toMap();
-            const int track = m.value(ClipKey::track).toInt();
-            if (track <= 0 || m.value(ClipKey::gap).toBool() || m.value(ClipKey::videoOnly).toBool()
-                || m.value(ClipKey::audioOnly).toBool() || trackLocked(track)
-                || !m.value(ClipKey::title).toString().isEmpty()
-                || m.contains(ClipKey::compoundJson) || m.value(ClipKey::adjust).toBool()
-                || m.value(ClipKey::mixIn).toInt() > 0 || m.value(ClipKey::mixOut).toInt() > 0)
-                continue;
-            const QString path = m.value(ClipKey::path).toString();
-            if (path.startsWith(QStringLiteral("color:")) || ProjectFile::isProject(path) || !pathHasAudio(path))
-                continue;
-            if (detachAudioOn(track, m.value(ClipKey::index).toInt())) {
-                changed = true;
-                again = true; // the entries moved on: look again
-                break;
-            }
+    QVariantList clips = entries();
+    const QVariantList pristine = clips;
+    struct Detached {
+        QVariantMap map;
+        QString link;
+    };
+    QList<Detached> detached;
+    for (int i = 0; i < clips.size(); ++i) {
+        QVariantMap m = clips.at(i).toMap();
+        const int track = m.value(ClipKey::track).toInt();
+        if (track <= 0 || m.value(ClipKey::gap).toBool() || m.value(ClipKey::videoOnly).toBool()
+            || m.value(ClipKey::audioOnly).toBool() || trackLocked(track)
+            || !m.value(ClipKey::title).toString().isEmpty()
+            || m.contains(ClipKey::compoundJson) || m.value(ClipKey::adjust).toBool()
+            || m.value(ClipKey::mixIn).toInt() > 0 || m.value(ClipKey::mixOut).toInt() > 0)
+            continue;
+        const QString path = m.value(ClipKey::path).toString();
+        if (path.startsWith(QStringLiteral("color:")) || ProjectFile::isProject(path) || !pathHasAudio(path))
+            continue;
+        const QString existingLink = m.value(ClipKey::link).toString();
+        const QString link = existingLink.isEmpty() ? newLinkId() : existingLink;
+        detached.append({m, link});
+        m.insert(ClipKey::videoOnly, true);
+        m.insert(ClipKey::volume, 0.0);
+        m.insert(ClipKey::link, link);
+        clips[i] = std::move(m);
+    }
+    if (detached.isEmpty())
+        return false;
+    if (!rebuild(clips, pristine))
+        return false;
+    for (const Detached &d : std::as_const(detached)) {
+        const QVariantMap &map = d.map;
+        const QString path = map.value(ClipKey::path).toString();
+        const int start = map.value(ClipKey::start).toInt();
+        const int in = map.value(ClipKey::in).toInt();
+        const int out = map.value(ClipKey::out).toInt();
+        const double volume = map.value(ClipKey::volume).toDouble();
+        const double speed = map.value(ClipKey::speed, 1.0).toDouble();
+        QScopedValueRollback<int> sampling(m_restoreSampling, map.value(ClipKey::frameBlend).toInt());
+        const bool placed = withSourceOrigin(map, [&] {
+            return connectAt(path, start, in, out, true, -1, speed, false, map.value(ClipKey::retime).toMap());
+        });
+        if (!placed) {
+            restore(pristine);
+            return false;
+        }
+        int t = -1, c = -1;
+        if (lastConnectedAddress(&t, &c) || placedAudioAt(path, start, &t, &c)) {
+            if (volume != 0.0)
+                setVolumeAt(t, c, volume);
+            setLinkAt(t, c, d.link);
         }
     }
-    return changed;
+    return true;
 }
 quint64 Timeline::narrowConforms() { return narrowConformCount.load(); }
 quint64 Timeline::wholeConforms() { return wholeConformCount.load(); }
@@ -878,7 +910,7 @@ bool Timeline::detachAudioOn(int track, int index) {
         return false;
     }
     int t = -1, c = -1;
-    if (volume != 0.0 && placedAudioAt(path, start, &t, &c))
+    if (volume != 0.0 && (lastConnectedAddress(&t, &c) || placedAudioAt(path, start, &t, &c)))
         setVolumeAt(t, c, volume);
     linkDetached(track, index, map.value(ClipKey::link).toString());
     return true;

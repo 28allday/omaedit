@@ -249,6 +249,8 @@ bool Timeline::connectTitleAt(const QString &text, int position, int length,
 
 bool Timeline::placeConnected(edit::Producer &producer, int position, int in,
                                  int out, int laneHint) {
+    m_lastConnectedTrack = -1;
+    m_lastConnectedIndex = -1;
     std::unique_ptr<edit::Producer> cut(producer.cut(in >= 0 ? in : 0,
                                                     out >= 0 ? out : -1));
     if (!cut || !cut->is_valid())
@@ -271,7 +273,25 @@ bool Timeline::placeConnected(edit::Producer &producer, int position, int in,
     keepCarvedClips(laneIdx + 1, position, position + cut->get_playtime());
     const bool ok = laneOverwrite(target, position, *cut);
     tidyConnected();
+    if (ok) {
+        const int placedTrack = laneIdx + 1;
+        const int entry = target->get_clip_index_at(position);
+        if (entry >= 0 && entry < target->count() && !target->is_blank(entry) && !target->is_mix(entry)) {
+            m_lastConnectedTrack = placedTrack;
+            m_lastConnectedIndex = clipIndexFromEntry(placedTrack, entry);
+        }
+    }
     return ok;
+}
+
+bool Timeline::lastConnectedAddress(int *track, int *index) const {
+    if (m_lastConnectedTrack < 1 || m_lastConnectedIndex < 0)
+        return false;
+    if (track)
+        *track = m_lastConnectedTrack;
+    if (index)
+        *index = m_lastConnectedIndex;
+    return true;
 }
 
 edit::Playlist *Timeline::ensureLane(int laneIdx) {

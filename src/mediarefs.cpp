@@ -5,7 +5,9 @@ namespace {
 bool sourceKey(const QString &key) {
     return QStringList{"path", "resource", "proxyPath", "originalPath", "source"}.contains(key);
 }
-bool jsonKey(const QString &key) { return key == QStringLiteral("compoundJson"); }
+bool jsonKey(const QString &key) {
+    return key == QStringLiteral("compoundJson") || key == QStringLiteral("mcam");
+}
 }
 QVariant MediaRefs::rewrite(const QVariant &value, const QVariantMap &paths) {
     if (value.metaType().id() == QMetaType::QVariantList) {
@@ -14,6 +16,7 @@ QVariant MediaRefs::rewrite(const QVariant &value, const QVariantMap &paths) {
     if (value.metaType().id() != QMetaType::QVariantMap) return value;
     QVariantMap out = value.toMap();
     for (auto it = out.begin(); it != out.end(); ++it) {
+        if (it.key() == QStringLiteral("customMetadata")) continue;
         if (sourceKey(it.key()) && it.value().metaType().id()==QMetaType::QString && paths.contains(it.value().toString())) it.value() = paths.value(it.value().toString());
         else if (it.key() == QStringLiteral("omavid:sourceState")) {
             auto state = rewrite(it.value(), paths).toMap();
@@ -36,6 +39,7 @@ QSet<QString> MediaRefs::paths(const QVariant &value) {
     } else if (value.metaType().id() == QMetaType::QVariantMap) {
         const QVariantMap map = value.toMap();
         for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
+            if (it.key() == QStringLiteral("customMetadata")) continue;
             if (sourceKey(it.key()) && it.value().metaType().id()==QMetaType::QString && !it.value().toString().isEmpty()) out.insert(it.value().toString());
             else if (jsonKey(it.key())) out.unite(paths(QJsonDocument::fromJson(it.value().toString().toUtf8()).toVariant()));
             else out.unite(paths(it.value()));

@@ -48,6 +48,7 @@ bool CommandRegistry::fail(const QString &message) {
   return false;
 }
 void CommandRegistry::refresh() {
+  invalidateShortcutCache();
   if (m_refreshPending)
     return;
   m_refreshPending = true;
@@ -58,6 +59,7 @@ void CommandRegistry::refresh() {
   });
 }
 void CommandRegistry::notifyBindings() {
+  invalidateShortcutCache();
   if (m_bindingsPending)
     return;
   m_bindingsPending = true;
@@ -71,11 +73,30 @@ bool CommandRegistry::attach(QObject *object) {
   if (!object)
     return false;
   const auto id = object->property("commandId").toString();
-  if (id.isEmpty() || (m_commands.value(id) && m_commands.value(id) != object))
+  const auto existing = m_index.constFind(id);
+  if (id.isEmpty() ||
+      (existing != m_index.constEnd() && m_entries.at(*existing).object &&
+       m_entries.at(*existing).object != object))
     return fail(tr("Duplicate command: %1").arg(id));
-  m_commands[id] = object;
-  connect(object, &QObject::destroyed, this, [this, id] {
-    m_commands.remove(id);
+  if (existing != m_index.constEnd()) {
+    m_entries[*existing].object = object;
+  } else {
+    m_index.insert(id, int(m_entries.size()));
+    m_entries.append(Entry{id, object});
+  }
+  connect(object, &QObject::destroyed, this, [this, id, object] {
+    const auto it = m_index.constFind(id);
+    if (it != m_index.constEnd() &&
+        (!m_entries.at(*it).object || m_entries.at(*it).object == object)) {
+      const int pos = *it;
+      const int last = int(m_entries.size()) - 1;
+      if (pos != last) {
+        m_entries[pos] = std::move(m_entries[last]);
+        m_index[m_entries.at(pos).id] = pos;
+      }
+      m_entries.removeLast();
+      m_index.remove(id);
+    }
     refresh();
     notifyBindings();
   });
@@ -84,22 +105,58 @@ bool CommandRegistry::attach(QObject *object) {
   return true;
 }
 QObject *CommandRegistry::command(const QString &id) const {
-  return m_commands.value(id);
+  const auto it = m_index.constFind(id);
+  return it == m_index.constEnd() ? nullptr : m_entries.at(*it).object.data();
+}
+void CommandRegistry::ensureShortcutCache() const {
+  if (m_shortcutCacheValid)
+    return;
+  m_defaultsCache.clear();
+  m_shortcutsCache.clear();
+  m_takenShortcuts.clear();
+  m_defaultOwner.clear();
+  for (const Entry &entry : m_entries) {
+    QStringList defs;
+    if (entry.object) {
+      for (const auto &key :
+           strings(entry.object->property("defaultShortcuts"))) {
+        const auto clean = canonical(key);
+        if (!clean.isEmpty() && !defs.contains(clean))
+          defs.append(clean);
+      }
+    }
+    for (const QString &key : std::as_const(defs)) {
+      const auto owner = m_defaultOwner.constFind(key);
+      if (owner == m_defaultOwner.constEnd() || entry.id < *owner)
+        m_defaultOwner.insert(key, entry.id);
+    }
+    QStringList active = defs;
+    if (m_overrides.contains(entry.id)) {
+      active.clear();
+      for (const auto &key : strings(m_overrides.value(entry.id))) {
+        const auto clean = canonical(key);
+        if (!clean.isEmpty() && !active.contains(clean))
+          active.append(clean);
+      }
+    }
+    for (const QString &key : std::as_const(active))
+      m_takenShortcuts.insert(key);
+    m_defaultsCache.insert(entry.id, std::move(defs));
+    m_shortcutsCache.insert(entry.id, std::move(active));
+  }
+  m_shortcutCacheValid = true;
 }
 QStringList CommandRegistry::defaults(const QString &id) const {
-  const auto *object = command(id);
-  QStringList out;
-  if (object)
-    for (const auto &key : strings(object->property("defaultShortcuts"))) {
-      const auto clean = canonical(key);
-      if (!clean.isEmpty() && !out.contains(clean))
-        out.append(clean);
-    }
-  return out;
+  ensureShortcutCache();
+  return m_defaultsCache.value(id);
 }
 QStringList CommandRegistry::shortcuts(const QString &id) const {
+  ensureShortcutCache();
+  if (const auto it = m_shortcutsCache.constFind(id);
+      it != m_shortcutsCache.constEnd())
+    return *it;
   if (!m_overrides.contains(id))
-    return defaults(id);
+    return {};
   QStringList out;
   for (const auto &key : strings(m_overrides.value(id))) {
     const auto clean = canonical(key);
@@ -115,11 +172,10 @@ QStringList CommandRegistry::shortcuts(const QString &id) const {
 // bindings), as is a Shift+ form some command already uses. Only dispatch
 // sees the extra form; the editor, hints and conflicts keep shortcuts().
 QStringList CommandRegistry::dispatchSequences(const QString &id) const {
-  auto out = shortcuts(id);
-  QStringList taken;
-  for (auto i = m_commands.cbegin(); i != m_commands.cend(); ++i)
-    taken += shortcuts(i.key());
-  for (const auto &text : shortcuts(id)) {
+  ensureShortcutCache();
+  const auto active = shortcuts(id);
+  auto out = active;
+  for (const auto &text : active) {
     const auto key = QKeySequence::fromString(text, QKeySequence::PortableText);
     if (key.count() != 1 || key[0].keyboardModifiers() != Qt::NoModifier)
       continue;
@@ -130,7 +186,7 @@ QStringList CommandRegistry::dispatchSequences(const QString &id) const {
     const auto shifted =
         QKeySequence(QKeyCombination(Qt::ShiftModifier, key[0].key()))
             .toString(QKeySequence::PortableText);
-    if (!taken.contains(shifted) && !out.contains(shifted))
+    if (!m_takenShortcuts.contains(shifted) && !out.contains(shifted))
       out.append(shifted);
   }
   return out;
@@ -166,19 +222,37 @@ bool CommandRegistry::overlap(const QString &a, const QString &b) const {
 }
 QStringList CommandRegistry::conflicts(const QString &id,
                                        const QStringList &sequences) const {
+  QStringList cleanWanted;
+  for (const auto &wanted : sequences) {
+    const auto clean = canonical(wanted);
+    if (!clean.isEmpty())
+      cleanWanted.append(clean);
+  }
   QStringList out;
-  for (auto i = m_commands.cbegin(); i != m_commands.cend(); ++i) {
-    if (i.key() == id || !overlap(id, i.key()))
+  if (cleanWanted.isEmpty())
+    return out;
+  ensureShortcutCache();
+  for (const Entry &entry : m_entries) {
+    if (entry.id == id || !overlap(id, entry.id))
       continue;
     bool conflict = false;
-    for (const auto &wanted : sequences)
-      for (const auto &existing : shortcuts(i.key()))
-        if (!canonical(wanted).isEmpty() &&
-            matches(canonical(wanted), existing))
+    const auto it = m_shortcutsCache.constFind(entry.id);
+    if (it == m_shortcutsCache.constEnd())
+      continue;
+    for (const auto &wanted : std::as_const(cleanWanted)) {
+      for (const auto &existing : *it) {
+        if (matches(wanted, existing)) {
           conflict = true;
+          break;
+        }
+      }
+      if (conflict)
+        break;
+    }
     if (conflict)
-      out.append(i.key());
+      out.append(entry.id);
   }
+  out.sort();
   return out;
 }
 void CommandRegistry::persist() {
@@ -243,29 +317,30 @@ QVariantList CommandRegistry::search(const QString &query,
                                      const QString &category) const {
   QVariantList rows;
   const auto words = query.simplified().split(' ', Qt::SkipEmptyParts);
-  for (auto i = m_commands.cbegin(); i != m_commands.cend(); ++i) {
-    auto *c = i.value().data();
+  ensureShortcutCache();
+  for (const Entry &entry : m_entries) {
+    auto *c = entry.object.data();
     if (!c)
       continue;
     const auto title = c->property("text").toString(),
                group = c->property("category").toString();
     if (!category.isEmpty() && category != group)
       continue;
-    const auto keys = shortcuts(i.key());
+    const auto keys = shortcuts(entry.id);
     const auto haystack =
-        title + ' ' + group + ' ' + i.key() + ' ' + keys.join(' ');
+        title + ' ' + group + ' ' + entry.id + ' ' + keys.join(' ');
     if (!std::all_of(words.begin(), words.end(), [&](const QString &word) {
           return haystack.contains(word, Qt::CaseInsensitive);
         }))
       continue;
-    rows.append(QVariantMap{{"id", i.key()},
+    rows.append(QVariantMap{{"id", entry.id},
                             {"text", title},
                             {"category", group},
                             {"scope", c->property("scope")},
                             {"available", c->property("available")},
                             {"shortcuts", keys},
                             {"hint", keys.join(" / ")},
-                            {"modified", keys != defaults(i.key())}});
+                            {"modified", keys != defaults(entry.id)}});
   }
   std::sort(rows.begin(), rows.end(), [](const QVariant &a, const QVariant &b) {
     const auto x = a.toMap(), y = b.toMap();
@@ -293,8 +368,8 @@ bool CommandRegistry::savePreset(const QString &name, bool replace) {
   if (settings.contains(key) && !replace)
     return fail(tr("That preset exists. Use Update or choose another name."));
   QVariantMap map = m_overrides;
-  for (auto i = m_commands.cbegin(); i != m_commands.cend(); ++i)
-    map[i.key()] = shortcuts(i.key());
+  for (const Entry &entry : std::as_const(m_entries))
+    map[entry.id] = shortcuts(entry.id);
   settings.setValue(
       key, QVariantMap{{"name", clean}, {"version", 1}, {"shortcuts", map}});
   settings.sync();
@@ -307,9 +382,11 @@ bool CommandRegistry::applyPreset(const QString &name) {
     return fail(tr("Shortcut preset is missing or unsupported."));
   const auto old = m_overrides;
   m_overrides = preset.value("shortcuts").toMap();
-  for (auto i = m_commands.cbegin(); i != m_commands.cend(); ++i) {
-    if (!conflicts(i.key(), shortcuts(i.key())).isEmpty()) {
+  invalidateShortcutCache();
+  for (const Entry &entry : std::as_const(m_entries)) {
+    if (!conflicts(entry.id, shortcuts(entry.id)).isEmpty()) {
       m_overrides = old;
+      invalidateShortcutCache();
       return fail(tr("This preset contains conflicting shortcuts. The current "
                      "map was kept."));
     }
@@ -328,8 +405,9 @@ QString CommandRegistry::hintForDefault(const QString &sequence) const {
   if (sequence.trimmed().isEmpty())
     return {};
   const auto key = canonical(sequence);
-  for (auto i = m_commands.cbegin(); i != m_commands.cend(); ++i)
-    if (defaults(i.key()).contains(key))
-      return hint(i.key());
+  ensureShortcutCache();
+  if (const auto it = m_defaultOwner.constFind(key);
+      it != m_defaultOwner.constEnd())
+    return hint(*it);
   return sequence;
 }

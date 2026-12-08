@@ -1,16 +1,19 @@
 #include "gradeplan.h"
 
 #include "colourpipeline.h"
+#include "frame.h"
 #include "gradeengine.h"
 
 #include <QColor>
 #include <QHash>
+#include <QImageReader>
 #include <QMap>
 #include <QPair>
 #include <QSet>
 #include <QVariantList>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <map>
 
@@ -314,39 +317,74 @@ struct Compiler {
                 if (!error->isEmpty()) return original;
                 if (viewingChild) nestedMatte = corrected;
             }
-            // Its key: qualifier and windows on its input, cleaned up.
-            if (!node.value("externalMatte").toString().isEmpty()) {
-                *error = QStringLiteral("an external matte");
-                return original;
-            }
+            // Its key: qualifier, windows and optional external matte on its input, cleaned up.
             int key = -1;
-            if (const auto table = maskTable(node, frame, error)) {
-                engine::GradeOp o;
-                o.kind = engine::GradeOp::Kind::Mask;
-                o.a = base.image;
-                o.table = table;
-                key = op(o);
-                const QVariantMap q = node.value("qualifier").toMap();
-                const int grow = std::clamp(int(std::round(number(q, "grow") * width / 1920.0)), -24, 24);
-                if (grow) {
-                    for (int direction = 0; direction < 2; ++direction) {
-                        engine::GradeOp g;
-                        g.kind = engine::GradeOp::Kind::Grow;
-                        g.a = key; g.amount = float(grow); g.channel = direction;
-                        key = op(g);
-                    }
+            const QString external = node.value("externalMatte").toString();
+            std::shared_ptr<engine::FilterImage> matte;
+            bool missingMatte = false;
+            if (!external.isEmpty()) {
+                QImageReader reader(external);
+                const QSize sz = reader.size();
+                QImage img;
+                if (sz.isValid() && qint64(sz.width()) * sz.height() <= 32 * 1024 * 1024)
+                    img = reader.read();
+                if (img.isNull()) {
+                    missingMatte = true;
+                } else {
+                    const QImage rgba = img.convertToFormat(QImage::Format_RGBA8888);
+                    matte = std::make_shared<engine::FilterImage>();
+                    matte->width = rgba.width();
+                    matte->height = rgba.height();
+                    matte->rgba.resize(size_t(rgba.width()) * rgba.height() * 4);
+                    const size_t rowBytes = size_t(rgba.width()) * 4;
+                    for (int y = 0; y < rgba.height(); ++y)
+                        std::memcpy(matte->rgba.data() + size_t(y) * rowBytes, rgba.constScanLine(y), rowBytes);
                 }
-                const int blur = std::clamp(int(std::round(number(q, "blur") * width / 1920.0)), 0, 64);
-                if (blur) {
-                    for (int direction = 0; direction < 2; ++direction) {
-                        engine::GradeOp b;
-                        b.kind = engine::GradeOp::Kind::Blur;
-                        b.a = key; b.amount = float(blur); b.channel = direction;
-                        key = op(b);
+            }
+            if (missingMatte) {
+                engine::GradeOp o;
+                o.kind = engine::GradeOp::Kind::Clear;
+                o.a = -1;
+                key = op(o);
+            } else {
+                if (const auto table = maskTable(node, frame, error)) {
+                    engine::GradeOp o;
+                    o.kind = engine::GradeOp::Kind::Mask;
+                    o.a = base.image;
+                    o.table = table;
+                    key = op(o);
+                }
+                if (!error->isEmpty()) return original;
+                if (matte) {
+                    engine::GradeOp o;
+                    o.kind = engine::GradeOp::Kind::ExternalMatte;
+                    o.a = key;
+                    o.image = std::move(matte);
+                    o.channel = node.value("matteChannel") == "alpha" ? 1 : 0;
+                    key = op(o);
+                }
+                if (key >= 0) {
+                    const QVariantMap q = node.value("qualifier").toMap();
+                    const int grow = std::clamp(int(std::round(number(q, "grow") * width / 1920.0)), -24, 24);
+                    if (grow) {
+                        for (int direction = 0; direction < 2; ++direction) {
+                            engine::GradeOp g;
+                            g.kind = engine::GradeOp::Kind::Grow;
+                            g.a = key; g.amount = float(grow); g.channel = direction;
+                            key = op(g);
+                        }
+                    }
+                    const int blur = std::clamp(int(std::round(number(q, "blur") * width / 1920.0)), 0, 64);
+                    if (blur) {
+                        for (int direction = 0; direction < 2; ++direction) {
+                            engine::GradeOp b;
+                            b.kind = engine::GradeOp::Kind::Blur;
+                            b.a = key; b.amount = float(blur); b.channel = direction;
+                            key = op(b);
+                        }
                     }
                 }
             }
-            if (!error->isEmpty()) return original;
             // The people in the picture: found once in the grade's input, whatever
             // the nodes before this have done to it, and refined per node.
             const QVariantMap ai = node.value("aiMask").toMap();
@@ -456,6 +494,9 @@ struct Compiler {
                 } else {
                     ++it;
                 }
+            // Unread outputs (neither read by a later op nor the final result) are free immediately.
+            if (!lastRead.count(virtualTarget))
+                free.push_back(target);
         }
         plan.registers = count;
         // The step shows the last operation's target: end on the result.
@@ -463,7 +504,7 @@ struct Compiler {
             engine::GradeOp copy;
             copy.kind = engine::GradeOp::Kind::Copy;
             copy.a = real.at(result);
-            copy.target = plan.registers++;
+            copy.target = !free.empty() ? free.back() : plan.registers++;
             plan.ops.push_back(copy);
         }
     }

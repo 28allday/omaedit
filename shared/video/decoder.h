@@ -3,9 +3,18 @@
 #include <QVariantMap>
 #include <functional>
 #include <memory>
+#include <mutex>
 struct AVFrame;
 struct AVBufferRef;
 namespace SuiteVideo {
+// Process-wide lock around Vulkan loader entry points shared with the render
+// engine so instance/device creation and teardown never race across threads.
+void setLoaderLock(std::recursive_mutex *lock);
+// Shared Vulkan FFmpeg device provider registered by the render layer so
+// standalone decoders (including NativeVideo) can reuse the engine's device.
+using SharedVulkanDevice = AVBufferRef *(*)(int *index);
+void setSharedVulkanDevice(SharedVulkanDevice provider);
+AVBufferRef *sharedVulkanDevice(int *index);
 struct DecodeOptions {
     QString backend = "software"; // software | vulkan | vaapi | nvdec
     QString device;

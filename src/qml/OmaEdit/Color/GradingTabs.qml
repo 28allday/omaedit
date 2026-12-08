@@ -52,6 +52,9 @@ Rectangle {
     signal trackCleared()
     signal trackMotionCopied(var points)
     signal frameRequested(int clipFrame)
+    signal tabRequested(int index)
+    signal currentWindowRequested(int index)
+    signal qualifierOpenToggled(bool open)
 
     color: Theme.panelBg
     // The height at which every tab shows whole (the qualifier shut under the
@@ -82,7 +85,10 @@ Rectangle {
                 text: root.merged && index === 1 ? qsTr("Curves and Masks") : root.tabs[index]
                 tip: qsTr("Open this tool for the selected layer")
                 checked: root.tab === index || (root.merged && index === 1 && root.tab === 2)
-                onClicked: root.tab = index
+                onClicked: {
+                    root.tabRequested(index)
+                    checked = Qt.binding(() => root.tab === index || (root.merged && index === 1 && root.tab === 2))
+                }
             }
         }
     }
@@ -208,7 +214,7 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         iconName: root.qualifierOpen ? "chevron-down" : "chevron-right"
                         text: root.qualifierOpen ? qsTr("Hide the colour pick") : qsTr("Show the colour pick")
-                        onClicked: root.qualifierOpen = !root.qualifierOpen
+                        onClicked: root.qualifierOpenToggled(!root.qualifierOpen)
                     }
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
@@ -272,7 +278,7 @@ Rectangle {
                 node: root.node
                 showOverlay: root.showOverlay
                 current: root.currentWindow
-                onSelected: function (index) { root.currentWindow = index }
+                onSelected: function (index) { root.currentWindowRequested(index) }
                 onWindowEdited: function (w,index) { root.windowEdited(w,index) }
                 onWindowsEdited: function (windows) { root.part("windows", windows) }
                 onOverlayToggled: function (on) { root.overlayToggled(on) }
@@ -332,7 +338,7 @@ Rectangle {
     }
     // The AI mask switched on from the node graph's wand, and shown.
     function openAiMask() {
-        root.tab = 2
+        root.tabRequested(2)
         var m = {}
         var was = root.node.aiMask !== undefined ? root.node.aiMask : {}
         for (var k in was) m[k] = was[k]

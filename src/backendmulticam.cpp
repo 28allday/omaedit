@@ -268,10 +268,11 @@ void Backend::startSync(const QString &name, const QVariantList &libraryIndices,
     pending.insert(QStringLiteral("syncMethod"), method);
     QList<int> offsets;
     if (method == QStringLiteral("audio")) {
+        pending.insert(QStringLiteral("generation"), m_mediaGeneration);
         m_pendingMulticam = pending;
         m_syncing = true;
         emit syncingChanged();
-        setBusy(true);
+        updateBusy();
         setStatus(tr("Syncing %1 clips by waveform…").arg(angles.size()));
         emit syncByAudioRequested(paths,pending.value("multicamFps").toDouble(),m_lastMediaSources);
         return;
@@ -359,11 +360,14 @@ void Backend::onClipsSynced(const QStringList &paths, const QList<int> &offsets,
     Q_UNUSED(paths);
     if (!m_syncing)
         return;
+    const bool stale = m_pendingMulticam.value(QStringLiteral("generation"), m_mediaGeneration).toInt() != m_mediaGeneration;
     m_syncing = false;
     emit syncingChanged();
-    setBusy(false);
     const QVariantMap pending = m_pendingMulticam;
     m_pendingMulticam.clear();
+    updateBusy();
+    if (stale)
+        return;
     if (!message.isEmpty()) {
         setStatus(message);
         emit failed(message);

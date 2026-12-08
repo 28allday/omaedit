@@ -1,7 +1,9 @@
 #pragma once
-#include <QMap>
+#include <QHash>
+#include <QList>
 #include <QObject>
 #include <QPointer>
+#include <QSet>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -53,11 +55,23 @@ signals:
   void triggered(const QString &id);
 
 private:
+  struct Entry {
+    QString id;
+    QPointer<QObject> object;
+  };
+  void invalidateShortcutCache() const { m_shortcutCacheValid = false; }
+  void ensureShortcutCache() const;
   QStringList defaults(const QString &id) const;
   bool overlap(const QString &a, const QString &b) const;
   bool fail(const QString &message);
   void persist();
-  QMap<QString, QPointer<QObject>> m_commands;
+  QList<Entry> m_entries;
+  QHash<QString, int> m_index;
+  mutable bool m_shortcutCacheValid = false;
+  mutable QHash<QString, QStringList> m_defaultsCache;
+  mutable QHash<QString, QStringList> m_shortcutsCache;
+  mutable QSet<QString> m_takenShortcuts;
+  mutable QHash<QString, QString> m_defaultOwner;
   QVariantMap m_overrides;
   int m_revision = 0;
   int m_bindingRevision = 0;

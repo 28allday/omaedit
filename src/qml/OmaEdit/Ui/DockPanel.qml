@@ -37,7 +37,117 @@ Item {
     readonly property var window: floating
     property string windowObjectName: "floating:" + controller.workspaceKey + ":" + panelId
     property Item surface
-    property Window floating
+    readonly property Window floating: floatingLoader.item as Window
+    property Loader floatingLoader: Loader {
+        active: root.detachable || root.viewer || root.detached || root.fullscreen
+        sourceComponent: Window {
+            id: floatingWin
+            readonly property bool typing: Commands.popupOpen || floatingNavigation.textFocused
+            KeyboardNavigation { id: floatingNavigation; window: floatingWin }
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.next-panel") : [] }
+                enabled: floatingWin.visible && !Commands.popupOpen
+                onActivated: floatingNavigation.cyclePanel(false)
+            }
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.previous-panel") : [] }
+                enabled: floatingWin.visible && !Commands.popupOpen
+                onActivated: floatingNavigation.cyclePanel(true)
+            }
+
+            objectName: root.windowObjectName
+            title: qsTr("OmaEdit — %1").arg(root.title)
+            width: 800
+            height: 500
+            minimumWidth: 260
+            minimumHeight: 180
+            color: Theme.windowBg
+            visible: !root.controller.suspended && root.controller.host.visible && !root.hidden && (root.detached || root.fullscreen)
+            transientParent: null
+            onVisibleChanged: {
+                if (visible)
+                    Qt.callLater(root.prepareWindow);
+
+            }
+            onXChanged: root.rememberGeometry()
+            onYChanged: root.rememberGeometry()
+            onWidthChanged: root.rememberGeometry()
+            onHeightChanged: root.rememberGeometry()
+            onClosing: function(event) {
+                event.accepted = false;
+                if (root.fullscreen)
+                    root.exitFullscreen();
+                else
+                    root.setDetached(false);
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.viewer-fullscreen") : [] }
+                enabled: floatingWin.visible && !floatingWin.typing && root.viewer
+                onActivated: Commands.trigger("view.viewer-fullscreen")
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.fullscreen") : [] }
+                enabled: floatingWin.visible && !floatingWin.typing
+                onActivated: Commands.trigger("view.fullscreen")
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.layout") : [] }
+                enabled: floatingWin.visible && !floatingWin.typing
+                onActivated: { root.controller.host.Window.window.requestActivate(); Commands.trigger("view.layout") }
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.escape") : [] }
+                enabled: floatingWin.visible && !floatingWin.typing
+                onActivated: Commands.trigger("view.escape")
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.play") : [] }
+                enabled: floatingWin.visible && !floatingWin.typing
+                onActivated: Commands.trigger("transport.play")
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.reverse") : [] }
+                enabled: floatingWin.visible && !floatingWin.typing
+                onActivated: Commands.trigger("transport.reverse")
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.stop") : [] }
+                enabled: floatingWin.visible && !floatingWin.typing
+                onActivated: Commands.trigger("transport.stop")
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.forward") : [] }
+                enabled: floatingWin.visible && !floatingWin.typing
+                onActivated: Commands.trigger("transport.forward")
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.previous-frame") : [] }
+                enabled: floatingWin.visible && !floatingWin.typing
+                onActivated: Commands.trigger("transport.previous-frame")
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.next-frame") : [] }
+                enabled: floatingWin.visible && !floatingWin.typing
+                onActivated: Commands.trigger("transport.next-frame")
+            }
+
+            Shortcut {
+                sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("project.save") : [] }
+                enabled: floatingWin.visible
+                onActivated: Commands.trigger("project.save")
+            }
+        }
+    }
 
     function capture() {
         return {
@@ -86,7 +196,7 @@ Item {
         if (!detachable)
             return ;
 
-        if (!on && floating.visible && !fullscreen && controller.store)
+        if (!on && floating && floating.visible && !fullscreen && controller.store)
             geometry = controller.store.windowGeometry(floating);
 
         if (on && maximized)
@@ -123,7 +233,7 @@ Item {
     }
 
     function prepareWindow() {
-        if (!controller.host.visible || hidden || (!detached && !fullscreen))
+        if (!floating || !controller.host.visible || hidden || (!detached && !fullscreen))
             return ;
 
         placing = true;
@@ -144,7 +254,7 @@ Item {
     }
 
     function rememberGeometry() {
-        if (!placing && !fullscreen && detached && floating.visible && controller.ready && !controller.applying && controller.store) {
+        if (!placing && !fullscreen && detached && floating && floating.visible && controller.ready && !controller.applying && controller.store) {
             geometry = controller.store.windowGeometry(floating);
             controller.changed();
         }
@@ -155,7 +265,7 @@ Item {
             setDetached(true);
 
         Qt.callLater(function() {
-            if (controller.store) {
+            if (floating && controller.store) {
                 placing = true;
                 controller.store.placeWindow(floating, geometry, name);
                 geometry = controller.store.windowGeometry(floating);
@@ -188,7 +298,7 @@ Item {
         Accessible.role: Accessible.Pane
         Accessible.name: root.title
         objectName: "panelSurface:" + root.controller.workspaceKey + ":" + root.panelId
-        parent: root.detached || root.fullscreen ? floating.contentItem : root.maximized ? root.controller.maximumArea : root
+        parent: (root.detached || root.fullscreen) && root.floating ? root.floating.contentItem : root.maximized ? root.controller.maximumArea : root
         anchors.fill: parent
         visible: !root.hidden
 
@@ -299,114 +409,6 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             clip: true
-        }
-
-    }
-
-    floating: Window {
-        readonly property bool typing: Commands.popupOpen || floatingNavigation.textFocused
-        KeyboardNavigation { id: floatingNavigation; window: floating }
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.next-panel") : [] }
-            enabled: floating.visible && !Commands.popupOpen
-            onActivated: floatingNavigation.cyclePanel(false)
-        }
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.previous-panel") : [] }
-            enabled: floating.visible && !Commands.popupOpen
-            onActivated: floatingNavigation.cyclePanel(true)
-        }
-
-        objectName: root.windowObjectName
-        title: qsTr("OmaEdit — %1").arg(root.title)
-        width: 800
-        height: 500
-        minimumWidth: 260
-        minimumHeight: 180
-        color: Theme.windowBg
-        visible: !root.controller.suspended && root.controller.host.visible && !root.hidden && (root.detached || root.fullscreen)
-        transientParent: null
-        onVisibleChanged: {
-            if (visible)
-                Qt.callLater(root.prepareWindow);
-
-        }
-        onXChanged: root.rememberGeometry()
-        onYChanged: root.rememberGeometry()
-        onWidthChanged: root.rememberGeometry()
-        onHeightChanged: root.rememberGeometry()
-        onClosing: function(event) {
-            event.accepted = false;
-            if (root.fullscreen)
-                root.exitFullscreen();
-            else
-                root.setDetached(false);
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.viewer-fullscreen") : [] }
-            enabled: floating.visible && !floating.typing && root.viewer
-            onActivated: Commands.trigger("view.viewer-fullscreen")
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.fullscreen") : [] }
-            enabled: floating.visible && !floating.typing
-            onActivated: Commands.trigger("view.fullscreen")
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.layout") : [] }
-            enabled: floating.visible && !floating.typing
-            onActivated: { root.controller.host.Window.window.requestActivate(); Commands.trigger("view.layout") }
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("view.escape") : [] }
-            enabled: floating.visible && !floating.typing
-            onActivated: Commands.trigger("view.escape")
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.play") : [] }
-            enabled: floating.visible && !floating.typing
-            onActivated: Commands.trigger("transport.play")
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.reverse") : [] }
-            enabled: floating.visible && !floating.typing
-            onActivated: Commands.trigger("transport.reverse")
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.stop") : [] }
-            enabled: floating.visible && !floating.typing
-            onActivated: Commands.trigger("transport.stop")
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.forward") : [] }
-            enabled: floating.visible && !floating.typing
-            onActivated: Commands.trigger("transport.forward")
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.previous-frame") : [] }
-            enabled: floating.visible && !floating.typing
-            onActivated: Commands.trigger("transport.previous-frame")
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("transport.next-frame") : [] }
-            enabled: floating.visible && !floating.typing
-            onActivated: Commands.trigger("transport.next-frame")
-        }
-
-        Shortcut {
-            sequences: { const rev = Commands.registry ? Commands.registry.bindingRevision : 0; return Commands.registry ? Commands.registry.dispatchSequences("project.save") : [] }
-            enabled: floating.visible
-            onActivated: Commands.trigger("project.save")
         }
 
     }

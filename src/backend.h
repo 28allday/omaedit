@@ -1758,6 +1758,8 @@ private:
     void setStatus(const QString &status);
     void sayRefused(const QString &why);
     void setBusy(bool busy);
+    void updateBusy();
+    void cancelProjectAsyncJobs();
     void setDirty(bool dirty, bool workerUpdate = false);
     void addRecent(const QString &path);
     QVariantMap libraryState() const;
@@ -1793,6 +1795,7 @@ private:
     QHash<QString, BeatTimes> m_beatTimes;
     QString m_beatSignature;
     BeatMapper *m_beatMapper = nullptr;
+    QSet<QString> m_beatJobs;
     int m_beatMapRevision = 0;
     void readBeatMaps();
     void storeBeatMap(const QString &path, const QVariant &map);
@@ -1972,6 +1975,7 @@ private:
     QMultiHash<QString, QVariantMap> m_pendingSubclips;
     Volumes *m_volumes = nullptr;
     bool m_mediaStatusPending = false;
+    QHash<QString, bool> m_mediaAvailability;
     // The project file's library order, so entries that import asynchronously
     // land in their line's place beside the offline ones added at once.
     QStringList m_restoreOrder;
@@ -2023,6 +2027,7 @@ private:
     QString m_captionExportFormat = QStringLiteral("srt");
     int m_captionExportTrack = -1;
     QSet<QString> m_restorePending;
+    QHash<QString, int> m_openPending;
     QVariantList m_markers; // {frame,text,type} mirror of the worker's list
     QVariantList m_tracks;  // header state mirror, see Timeline::tracks()
     int m_destTrack = 0;
@@ -2123,6 +2128,7 @@ private:
     QString m_mediaPlayback = QStringLiteral("preferred");
     bool m_photoshopSplitting = false;
     bool m_aafProbing = false, m_aafProbed = false; // the first look for the AAF module, off the GUI thread
+    void refreshPlugins(bool probeAaf);
     QVariantMap m_lastMediaSources;
     int m_mediaSourceSyncs = 0;
     // The table of media sources is built from the whole library, so it is

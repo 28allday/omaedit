@@ -46,8 +46,10 @@ struct Store {
     std::list<QString> order;
     QHash<QString,std::list<QString>::iterator> positions;
     qint64 used=0;
+    quint64 generation=0;
     bool initialized=false;
     void touch(const QString &name){auto it=positions.find(name);if(it!=positions.end())order.erase(it.value());order.push_front(name);positions[name]=order.begin();}
+    void drop(const QString &name){if(auto it=positions.find(name);it!=positions.end()){order.erase(it.value());positions.erase(it);}QFile::remove(directory+'/'+name);used-=sizes.take(name);revisions.remove(name);}
     // An entry that cannot be removed (permissions, a read-only mount) leaves
     // the books too: kept counted, it could never be evicted and every later
     // trim would empty the rest of the cache.
@@ -199,29 +201,67 @@ qint64 ThumbnailDiskCache::bytes(){
     return mine+keptBytes();
 }
 QImage ThumbnailDiskCache::read(const QString &key){
-    auto &s=store();QMutexLocker lock(&s.mutex);s.initialize();if(s.directory.isEmpty())return {};
-    s.trim();const auto name=s.name(key);if(!s.sizes.contains(name))return {};
-    QImage image(s.directory+'/'+name);if(!image.isNull())s.touch(name);return image;
+    struct Target { QString path,name; quint64 generation=0; };
+    auto &s=store();
+    const Target target=[&]{
+        QMutexLocker lock(&s.mutex);
+        s.initialize();
+        if(s.directory.isEmpty())return Target{};
+        s.trim();
+        const QString name=s.name(key);
+        if(!s.sizes.contains(name))return Target{};
+        return Target{s.directory+'/'+name,name,s.generation};
+    }();
+    if(target.path.isEmpty())return {};
+    QImage image(target.path);
+    if(!image.isNull()){
+        QMutexLocker lock(&s.mutex);
+        if(s.generation==target.generation && s.sizes.contains(target.name))s.touch(target.name);
+    }
+    return image;
 }
 QByteArray ThumbnailDiskCache::packed(const QImage &image){
-    QImage preview=image;if(WorkingFrame::isTagged(preview))preview=WorkingFrame::fromTagged(preview).display({}).convertToFormat(QImage::Format_RGBA8888);
+    const QImage preview=WorkingFrame::shown(image);
     QByteArray bytes;QBuffer buffer(&bytes);
     if(preview.isNull()||!buffer.open(QIODevice::WriteOnly)||!preview.save(&buffer,"PNG"))return {};
     return bytes;
 }
 void ThumbnailDiskCache::write(const QString &key,const QImage &image,const QByteArray &packedAlready){
     if(image.isNull())return;
-    auto &s=store();QMutexLocker lock(&s.mutex);s.initialize();if(s.directory.isEmpty())return;
-    s.trim();const auto name=s.name(key);
-    if(s.sizes.contains(name) && s.revisions.value(name)==image.cacheKey()){s.touch(name);return;}
+    const qint64 revision=image.cacheKey();
+    struct Target { QString path,name; quint64 generation=0; };
+    auto &s=store();
+    const Target target=[&]{
+        QMutexLocker lock(&s.mutex);
+        s.initialize();
+        if(s.directory.isEmpty())return Target{};
+        s.trim();
+        if(limit()<=0)return Target{};
+        const QString name=s.name(key);
+        if(s.sizes.contains(name) && s.revisions.value(name)==revision){s.touch(name);return Target{};}
+        return Target{s.directory+'/'+name,name,s.generation};
+    }();
+    if(target.path.isEmpty())return;
     const QByteArray bytes=packedAlready.isEmpty()?packed(image):packedAlready;
     if(bytes.isEmpty())return;
-    const auto size=bytes.size();if(size>limit())return;
-    if(!writeWhole(s.directory+'/'+name,bytes))return;
-    s.used+=size-s.sizes.value(name);s.sizes[name]=size;s.revisions[name]=image.cacheKey();s.touch(name);s.trim();
+    const auto size=bytes.size();
+    if(size>limit())return;
+    if(!writeWhole(target.path,bytes))return;
+    QMutexLocker lock(&s.mutex);
+    if(s.generation!=target.generation || s.directory.isEmpty()){
+        QFile::remove(target.path);
+        return;
+    }
+    if(size>limit()){
+        s.drop(target.name);
+        s.trim();
+        return;
+    }
+    s.used+=size-s.sizes.value(target.name);s.sizes[target.name]=size;s.revisions[target.name]=revision;s.touch(target.name);s.trim();
 }
 void ThumbnailDiskCache::reopen(){
     auto &s=store();QMutexLocker lock(&s.mutex);
+    ++s.generation;
     s.alive.reset();s.directory.clear();
     s.session=QUuid::createUuid().toByteArray();s.sizes.clear();s.revisions.clear();s.order.clear();s.positions.clear();s.used=0;s.initialized=false;
     lock.unlock();

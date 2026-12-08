@@ -93,10 +93,12 @@ private:
     void poll();
     void retire(std::shared_ptr<Job> job);
     void watch();
+    void wakeWatcherLocked();
     static bool dependenciesMoved(Job &job);
     // The render whose files the watcher looks at (under m_mutex).
     std::shared_ptr<Job> m_watched;
-    bool m_watchNow = false;
+    QObject *m_watchAgent = nullptr;
+    std::function<void()> m_watchSync;
     std::unique_ptr<QThread> m_watcher;
     std::shared_ptr<Job> m_current, m_pending;
     // The render `invalidate` ended, held for the next one to look through.

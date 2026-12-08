@@ -622,14 +622,14 @@ bool Timeline::withMixesReleased(int track, const QList<int> &outgoing, int said
 // removed, for takeBrokenDissolves). False, with the timeline as it was, when
 // the edit fails. The edit must leave the clips' indices as they are.
 bool Timeline::withMixesHeld(int track, int index, const std::function<bool()> &edit) {
-    struct Held { int index, before, after; QString style; };
+    struct Held { int index; MixParts parts; QString style, align; };
     QList<Held> held;
     if (!m_restoring)
         for (const HandleMix &mix : handleMixesOn(track))
             if (mix.index == index - 1 || mix.index == index) {
                 const QVariantMap a = entryMapOn(track, mix.index);
-                const MixParts parts = mixParts(a);
-                held.append({mix.index, parts.extB + parts.overlap, parts.extA, a.value(ClipKey::mixStyle).toString()});
+                held.append({mix.index, mixParts(a), a.value(ClipKey::mixStyle).toString(),
+                             a.value(ClipKey::mixAlign).toString()});
             }
     if (held.isEmpty())
         return edit();
@@ -644,11 +644,20 @@ bool Timeline::withMixesHeld(int track, int index, const std::function<bool()> &
     if (!edit())
         return back();
     for (const Held &mix : std::as_const(held)) {
-        if (!addMixAcrossOn(track, mix.index, mix.before + mix.after, mix.style)) {
-            ++m_brokenDissolves;
-            continue;
+        if (mix.parts.overlap == 0) {
+            // Pure handle transition: cap each side to its remaining handle
+            // without introducing overlap when a handle shrank.
+            if (putMixAcrossOn(track, mix.index, mix.parts.extA, mix.parts.extB, mix.style, mix.align) < 1)
+                ++m_brokenDissolves;
+        } else {
+            const int before = mix.parts.extB + mix.parts.overlap;
+            const int after = mix.parts.extA;
+            if (!addMixAcrossOn(track, mix.index, before + after, mix.style)) {
+                ++m_brokenDissolves;
+                continue;
+            }
+            setMixSidesOn(track, mix.index, before, after); // (false when it already sits so)
         }
-        setMixSidesOn(track, mix.index, mix.before, mix.after); // (false when it already sits so)
     }
     return true;
 }

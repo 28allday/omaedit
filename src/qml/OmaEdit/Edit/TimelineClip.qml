@@ -223,50 +223,54 @@ Rectangle {
     }
 
     // Filled ramps and outlined diagonals keep fades legible over footage.
-    Canvas {
-        id: fadeRamps
-        objectName: "fadeRamps"
+    Loader {
         x: root.paintFrom
         width: root.paintTo - root.paintFrom
         height: parent.height
         z: 1
-        visible: (root.fadeInFrac > 0 || root.fadeOutFrac > 0) && width > 0
-        // In the block's own pixels; the canvas covers only the part on
-        // screen, so the ramps are drawn shifted by where it starts.
-        readonly property real inWidth: Math.min(root.width, root.fadeInFrac * root.width)
-        readonly property real outWidth: Math.min(root.width, root.fadeOutFrac * root.width)
-        onXChanged: requestPaint()
-        onInWidthChanged: requestPaint()
-        onOutWidthChanged: requestPaint()
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
-        Connections { target: Theme; function onAccentChanged() { fadeRamps.requestPaint() } }
-        onPaint: {
-            const ctx = getContext("2d")
-            ctx.clearRect(0, 0, width, height)
-            function ramp(edge, inner) {
-                ctx.beginPath()
-                ctx.moveTo(edge, height)
-                ctx.lineTo(edge, 0)
-                ctx.lineTo(inner, 0)
-                ctx.closePath()
-                ctx.fillStyle = String(Theme.scrimStrong)
-                ctx.fill()
-                ctx.beginPath()
-                ctx.moveTo(edge, height - 1)
-                ctx.lineTo(inner, 1)
-                ctx.strokeStyle = String(Theme.scrimStrong)
-                ctx.lineWidth = 4
-                ctx.stroke()
-                ctx.strokeStyle = String(Theme.accent)
-                ctx.lineWidth = 2
-                ctx.stroke()
+        active: root.fadeInFrac > 0 || root.fadeOutFrac > 0
+        sourceComponent: Canvas {
+            id: fadeRamps
+            objectName: "fadeRamps"
+            visible: width > 0
+            // In the block's own pixels; the canvas covers only the part on
+            // screen, so the ramps are drawn shifted by where it starts.
+            readonly property real offsetX: root.paintFrom
+            readonly property real inWidth: Math.min(root.width, root.fadeInFrac * root.width)
+            readonly property real outWidth: Math.min(root.width, root.fadeOutFrac * root.width)
+            onOffsetXChanged: requestPaint()
+            onInWidthChanged: requestPaint()
+            onOutWidthChanged: requestPaint()
+            onWidthChanged: requestPaint()
+            onHeightChanged: requestPaint()
+            Connections { target: Theme; function onAccentChanged() { fadeRamps.requestPaint() } }
+            onPaint: {
+                const ctx = getContext("2d")
+                ctx.clearRect(0, 0, width, height)
+                function ramp(edge, inner) {
+                    ctx.beginPath()
+                    ctx.moveTo(edge, height)
+                    ctx.lineTo(edge, 0)
+                    ctx.lineTo(inner, 0)
+                    ctx.closePath()
+                    ctx.fillStyle = String(Theme.scrimStrong)
+                    ctx.fill()
+                    ctx.beginPath()
+                    ctx.moveTo(edge, height - 1)
+                    ctx.lineTo(inner, 1)
+                    ctx.strokeStyle = String(Theme.scrimStrong)
+                    ctx.lineWidth = 4
+                    ctx.stroke()
+                    ctx.strokeStyle = String(Theme.accent)
+                    ctx.lineWidth = 2
+                    ctx.stroke()
+                }
+                ctx.save()
+                ctx.translate(-offsetX, 0)
+                if (inWidth > 0) ramp(0, inWidth)
+                if (outWidth > 0) ramp(root.width, root.width - outWidth)
+                ctx.restore()
             }
-            ctx.save()
-            ctx.translate(-x, 0)
-            if (inWidth > 0) ramp(0, inWidth)
-            if (outWidth > 0) ramp(root.width, root.width - outWidth)
-            ctx.restore()
         }
     }
 
@@ -370,26 +374,29 @@ Rectangle {
             border.width: 1
             border.color: Theme.accent
             Rectangle { anchors.fill: parent; anchors.margins: 1; color: Theme.transitionWash }
-            Canvas {
-                id: dissolveLine
+            Loader {
                 anchors.fill: parent
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-                Connections { target: Theme; function onAccentChanged() { dissolveLine.requestPaint() } }
-                onPaint: {
-                    const ctx = getContext("2d")
-                    ctx.clearRect(0, 0, width, height)
-                    ctx.beginPath()
-                    ctx.moveTo(0, height)
-                    ctx.lineTo(width, 0)
-                    ctx.moveTo(0, 0)
-                    ctx.lineTo(width, height)
-                    ctx.strokeStyle = String(Theme.scrimStrong)
-                    ctx.lineWidth = 4
-                    ctx.stroke()
-                    ctx.strokeStyle = String(Theme.accent)
-                    ctx.lineWidth = 1.5
-                    ctx.stroke()
+                active: side.ownWidth > 0
+                sourceComponent: Canvas {
+                    id: dissolveLine
+                    onWidthChanged: requestPaint()
+                    onHeightChanged: requestPaint()
+                    Connections { target: Theme; function onAccentChanged() { dissolveLine.requestPaint() } }
+                    onPaint: {
+                        const ctx = getContext("2d")
+                        ctx.clearRect(0, 0, width, height)
+                        ctx.beginPath()
+                        ctx.moveTo(0, height)
+                        ctx.lineTo(width, 0)
+                        ctx.moveTo(0, 0)
+                        ctx.lineTo(width, height)
+                        ctx.strokeStyle = String(Theme.scrimStrong)
+                        ctx.lineWidth = 4
+                        ctx.stroke()
+                        ctx.strokeStyle = String(Theme.accent)
+                        ctx.lineWidth = 1.5
+                        ctx.stroke()
+                    }
                 }
             }
         }

@@ -46,6 +46,9 @@ FormDialog {
                 color: Theme.textSecondary
                 wrapMode: TextEdit.Wrap
                 selectByMouse: true
+                leftPadding: Theme.s2; rightPadding: Theme.s2
+                topPadding: Theme.s2; bottomPadding: Theme.s2
+                topInset: 0; bottomInset: 0
                 background: Rectangle { color: Theme.windowBg; radius: Theme.rControl }
             }
         }

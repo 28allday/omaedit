@@ -428,8 +428,13 @@ Item {
                         selectedTrack: root.selectedTrack
                         compact: root.compactMixer
                         currentTab: root.mixerTab
-                        onCompactChanged: root.compactMixer = compact
-                        onCurrentTabChanged: root.mixerTab = currentTab
+                        onCompactToggled: function (c) { root.compactMixer = c }
+                        onTabSelected: function (i) { root.mixerTab = i }
+                        Connections {
+                            target: root
+                            function onCompactMixerChanged() { mixer.compact = root.compactMixer }
+                            function onMixerTabChanged() { mixer.currentTab = root.mixerTab }
+                        }
                         onTrackSelected: function (t) { root.selectedTrack = t }
                         onMixFinished: function (t, key) { root.mixFinished(t <= -10 ? -2 : t, t <= -10 ? "buses" : key) }
                         onMixStarted: function (t, key) { root.mixStarted(t <= -10 ? -2 : t, t <= -10 ? "buses" : key) }
@@ -617,6 +622,7 @@ Item {
                     rangeIn: root.rangeIn
                     rangeOut: root.rangeOut
                     trackLevels: root.trackLevels
+                    buses: root.buses
                     master: root.master
                     masterLeft: root.masterLeft
                     masterRight: root.masterRight
@@ -683,7 +689,7 @@ Item {
         MenuAction { text: qsTr("Delete Clip"); iconName: "trash-2"; enabled: root.selectedClip >= 0; onTriggered: root.clipRemoveRequested(root.selectedClip, false) }
         MenuAction { text: qsTr("Ripple Delete Clip"); enabled: root.selectedClip >= 0; onTriggered: root.clipRemoveRequested(root.selectedClip, true) }
         C.MenuSeparator {}
-        C.Menu {
+        ContextMenu {
             title: qsTr("Add Track")
             Repeater {
                 model: Theme.roleNames

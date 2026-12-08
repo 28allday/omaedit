@@ -9,10 +9,70 @@
 #include <QJsonDocument>
 #include <QTimer>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <utility>
+
+extern "C" {
+#include <libavutil/tx.h>
+}
+
 namespace {
 constexpr int kFrequency = 48000, kChannels = 2;
+
+struct SpectrumFft {
+  static constexpr int kSize = 1024;
+  static constexpr int kBins = kSize / 2 + 1;
+  static constexpr int kBands = 48;
+
+  AVTXContext *ctx = nullptr;
+  av_tx_fn fn = nullptr;
+  int cachedN = 0;
+  int cachedRate = 0;
+  std::array<float, kSize> hann{};
+  std::array<std::pair<int, int>, kBands> bandRange{};
+  alignas(32) std::array<float, kSize> input{};
+  alignas(32) std::array<AVComplexFloat, kBins> output{};
+
+  SpectrumFft() {
+    const float scale = 1.0f;
+    if (av_tx_init(&ctx, &fn, AV_TX_FLOAT_RDFT, 0, kSize, &scale,
+                   AV_TX_UNALIGNED) < 0) {
+      ctx = nullptr;
+      fn = nullptr;
+    }
+  }
+  ~SpectrumFft() { av_tx_uninit(&ctx); }
+  SpectrumFft(const SpectrumFft &) = delete;
+  SpectrumFft &operator=(const SpectrumFft &) = delete;
+
+  void prepare(int n, int rate) {
+    if (n != cachedN) {
+      cachedN = n;
+      const double denom = double(n - 1);
+      for (int i = 0; i < n; ++i)
+        hann[size_t(i)] = float(0.5 - 0.5 * std::cos(2.0 * M_PI * i / denom));
+    }
+    if (rate != cachedRate) {
+      cachedRate = rate;
+      constexpr double fLo = 40.0, fHi = 16000.0;
+      const double step = std::pow(fHi / fLo, 1.0 / (kBands - 1));
+      const double half = std::sqrt(step);
+      for (int b = 0; b < kBands; ++b) {
+        const double fc = fLo * std::pow(fHi / fLo, double(b) / (kBands - 1));
+        int kLo =
+            std::clamp(int(std::ceil((fc / half) * kSize / rate)), 1, kBins - 1);
+        int kHi = std::clamp(int(std::floor((fc * half) * kSize / rate)), 1,
+                             kBins - 1);
+        if (kHi < kLo)
+          kLo = kHi =
+              std::clamp(int(std::lround(fc * kSize / rate)), 1, kBins - 1);
+        bandRange[size_t(b)] = {kLo, kHi};
+      }
+    }
+  }
+};
 }
 
 bool PlayerWorker::fineAudioSample(qint64 *sample) const {
@@ -448,6 +508,7 @@ void PlayerWorker::resetLoudness() {
   m_loudnessFingerprint.clear();
   emit loudnessAnalyzed(100, {}, {});
   m_loudness.reset(kFrequency, kChannels);
+  m_loudnessTick = 0;
   emit loudnessChanged(m_loudness.snapshot(), m_loudness.history());
 }
 
@@ -457,44 +518,51 @@ void PlayerWorker::feedMeters(const QByteArray &audio) {
   const auto *samples = reinterpret_cast<const int16_t *>(audio.constData());
   const int frames = audio.size() / (kChannels * int(sizeof(int16_t)));
   m_loudness.push(samples, frames);
-  if (++m_loudnessTick % 3 == 0)
+  const int hops = int(m_loudness.hopCount());
+  if (hops != m_loudnessTick) {
+    m_loudnessTick = hops;
     emit loudnessChanged(m_loudness.snapshot(), m_loudness.history());
+  }
   emit spectrumChanged(spectrumOf(audio, kChannels, kFrequency));
 }
 
-// 48 log-spaced bins, 40 Hz–16 kHz, from a Hann-windowed mono fold of the
-// frame's first 1024 samples. A naive DFT at 48 bins is ~50k multiplies —
-// nothing, and no FFT dependency.
+// 48 log-spaced bands, 40 Hz–16 kHz, from a Hann-windowed mono fold of the
+// frame's first 1024 samples via a 1024-point real FFT (AV_TX_FLOAT_RDFT).
 QList<float> PlayerWorker::spectrumOf(const QByteArray &audio, int channels,
                                       int rate) {
   QList<float> bins;
+  if (channels <= 0 || rate <= 0)
+    return bins;
   const auto *samples = reinterpret_cast<const int16_t *>(audio.constData());
-  const int frames =
-      channels > 0 ? audio.size() / (channels * int(sizeof(int16_t))) : 0;
-  const int n = qMin(1024, frames);
+  const int frames = audio.size() / (channels * int(sizeof(int16_t)));
+  const int n = qMin(SpectrumFft::kSize, frames);
   if (n < 64)
     return bins;
-  std::vector<double> mono(static_cast<size_t>(n), 0.0);
+  thread_local SpectrumFft fft;
+  if (!fft.ctx || !fft.fn)
+    return bins;
+  fft.prepare(n, rate);
+  const float invScale = 1.0f / (float(channels) * 32768.0f);
   for (int i = 0; i < n; ++i) {
-    double v = 0.0;
+    float v = 0.0f;
     for (int c = 0; c < channels; ++c)
-      v += samples[i * channels + c];
-    const double w = 0.5 - 0.5 * std::cos(2.0 * M_PI * i / (n - 1));
-    mono[size_t(i)] = v / channels / 32768.0 * w;
+      v += float(samples[i * channels + c]);
+    fft.input[size_t(i)] = v * invScale * fft.hann[size_t(i)];
   }
-  constexpr int kBins = 48;
-  const double fLo = 40.0, fHi = 16000.0;
-  bins.reserve(kBins);
-  for (int b = 0; b < kBins; ++b) {
-    const double f = fLo * std::pow(fHi / fLo, double(b) / (kBins - 1));
-    const double w = 2.0 * M_PI * f / rate;
-    double re = 0.0, im = 0.0;
-    for (int i = 0; i < n; ++i) {
-      re += mono[size_t(i)] * std::cos(w * i);
-      im -= mono[size_t(i)] * std::sin(w * i);
+  if (n < SpectrumFft::kSize)
+    std::fill(fft.input.begin() + n, fft.input.end(), 0.0f);
+  fft.fn(fft.ctx, fft.output.data(), fft.input.data(), sizeof(float));
+  const double norm = 2.0 / (double(n) * 0.5); // Hann coherent gain
+  bins.reserve(SpectrumFft::kBands);
+  for (int b = 0; b < SpectrumFft::kBands; ++b) {
+    const auto [kLo, kHi] = fft.bandRange[size_t(b)];
+    double mag2 = 0.0;
+    for (int k = kLo; k <= kHi; ++k) {
+      const double re = fft.output[size_t(k)].re;
+      const double im = fft.output[size_t(k)].im;
+      mag2 = std::max(mag2, re * re + im * im);
     }
-    const double mag =
-        2.0 * std::sqrt(re * re + im * im) / (n * 0.5); // Hann gain
+    const double mag = std::sqrt(mag2) * norm;
     bins.append(mag > 1e-6 ? float(qMax(-100.0, 20.0 * std::log10(mag)))
                            : -100.0f);
   }
@@ -535,10 +603,9 @@ void PlayerWorker::continueAnalysis() {
   Analysis &a = *m_analysis;
   const int end = qMin(a.total, a.position + 25);
   for (; a.position < end; ++a.position) {
-    const QByteArray audio =
-        a.scratch->audioAt(a.position, kFrequency, kChannels);
-    const auto *samples = reinterpret_cast<const int16_t *>(audio.constData());
-    a.meter.push(samples, audio.size() / (kChannels * int(sizeof(int16_t))));
+    const std::vector<float> samples =
+        a.scratch->soundAt(a.position, kFrequency, kChannels);
+    a.meter.push(samples.data(), int(samples.size()) / kChannels);
   }
   if (a.position < a.total) {
     emit loudnessAnalyzed(
@@ -588,7 +655,8 @@ void PlayerWorker::normalizeLoudness(double target, double peakCeiling) {
   // cannot be raised all the way, and the result says so.
   constexpr double floorDb = -60., ceilingDb = 24.;
   double applied = 0;
-  if (in == 0 && out == m_timeline.frameCount() - 1) {
+  const bool hasVolumeAutomation = !master.value("automationKeys").toMap().value("volume").toList().isEmpty();
+  if (in == 0 && out == m_timeline.frameCount() - 1 && !hasVolumeAutomation) {
     const double volume = master.value("volume").toDouble();
     master["volume"] = qBound(floorDb, volume + delta, ceilingDb);
     applied = master.value("volume").toDouble() - volume;

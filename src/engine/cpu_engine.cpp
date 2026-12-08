@@ -112,9 +112,9 @@ void fillFrame(FrameF &f, float r, float g, float b, float a) {
 
 // A grade plan (grade.h) on the CPU: the same operations as grade.comp.
 void runPlan(const GradePlan &plan, const FrameF &input, FrameF &out, std::vector<FrameF> &regs,
-             const std::function<bool(const FrameF &, const GradeOp &, size_t, FrameF &)> &findPeople) {
+             const std::function<const FrameF *(const FrameF &, const GradeOp &, size_t)> &findPeople) {
     const int w = input.width, h = input.height;
-    if (int(regs.size()) < plan.registers) regs.resize(size_t(plan.registers));
+    if (int(regs.size()) != plan.registers) regs.resize(size_t(plan.registers));
     for (auto &r : regs)
         if (r.width != w || r.height != h) r.resize(w, h);
     copyFrame(regs[0], input);
@@ -124,13 +124,12 @@ void runPlan(const GradePlan &plan, const FrameF &input, FrameF &out, std::vecto
         FrameF &to = regs[size_t(op.target)];
         if (op.kind == GradeOp::Kind::People) {
             // `found` is the picture cut out by the network: its alpha is the matte.
-            FrameF found;
-            const bool matte = findPeople(regs[size_t(op.a)], op, people++, found);
+            const FrameF *found = findPeople(regs[size_t(op.a)], op, people++);
             parallelRows(0, h, [&](int first, int lastRow) {
                 for (int y = first; y < lastRow; ++y)
                     for (int x = 0; x < w; ++x) {
                         float *o = to.px(x, y);
-                        o[0] = matte ? found.px(x, y)[3] : 1.f;
+                        o[0] = found ? found->px(x, y)[3] : 1.f;
                         o[1] = o[2] = 0.f;
                         o[3] = 1.f;
                     }
@@ -228,6 +227,35 @@ void runPlan(const GradePlan &plan, const FrameF &input, FrameF &out, std::vecto
                     case GradeOp::Kind::Clear: o[0] = o[1] = o[2] = o[3] = 0.f; break;
                     case GradeOp::Kind::MatteView: o[0] = o[1] = o[2] = a ? a[0] : 1.f; o[3] = 1.f; break;
                     case GradeOp::Kind::People: break;  // above
+                    case GradeOp::Kind::ExternalMatte: {
+                        float sampleVal = 0.f;
+                        if (op.image && op.image->width > 0 && op.image->height > 0 &&
+                            op.image->rgba.size() >= size_t(op.image->width) * op.image->height * 4) {
+                            const int mw = op.image->width, mh = op.image->height;
+                            const float mx = (x + 0.5f) / float(w) * float(mw) - 0.5f;
+                            const float my = (y + 0.5f) / float(h) * float(mh) - 0.5f;
+                            const int ix = int(std::floor(mx)), iy = int(std::floor(my));
+                            const float fx = mx - float(ix), fy = my - float(iy);
+                            auto tap = [&](int tx, int ty, int k) {
+                                tx = std::clamp(tx, 0, mw - 1);
+                                ty = std::clamp(ty, 0, mh - 1);
+                                return op.image->rgba[(size_t(ty) * mw + tx) * 4 + k] / 255.f;
+                            };
+                            float m[4];
+                            for (int k = 0; k < 4; ++k) {
+                                const float c00 = tap(ix, iy, k), c10 = tap(ix + 1, iy, k);
+                                const float c01 = tap(ix, iy + 1, k), c11 = tap(ix + 1, iy + 1, k);
+                                const float top = c00 + (c10 - c00) * fx;
+                                const float bottom = c01 + (c11 - c01) * fx;
+                                m[k] = top + (bottom - top) * fy;
+                            }
+                            sampleVal = op.channel ? m[3] : (11.f * m[0] + 16.f * m[1] + 5.f * m[2]) / 32.f;
+                        }
+                        o[0] = grade::unit((a ? a[0] : 1.f) * sampleVal);
+                        o[1] = o[2] = 0.f;
+                        o[3] = 1.f;
+                        break;
+                    }
                     }
                 }
         }, 16);
@@ -252,8 +280,10 @@ void runPlan(const GradePlan &plan, const FrameF &input, FrameF &out, std::vecto
 
 class CpuEngine final : public Engine {
 public:
+    explicit CpuEngine(std::string note = {}) : m_note(std::move(note)) {}
     bool isGpu() const override { return false; }
     std::string deviceName() const override { return "CPU"; }
+    std::string note() const override { return m_note; }
 
     int createSource() override {
         const int id = m_nextId++;
@@ -309,13 +339,32 @@ public:
         const auto it = m_sources.find(id);
         if (it == m_sources.end() || it->second.filters == filters) return;
         auto &s = it->second;
-        std::vector<std::remove_reference_t<decltype(s.steps)>::value_type> next(filters.size());
-        for (size_t i = 0; i < filters.size(); ++i)
-            if (filterStepKept(s.filters, filters, i)) next[i] = std::move(s.steps[i]);  // as in vk_engine.cpp
+        // Mirror VkEngine: keep allocated step buffers across parameter edits
+        // (slider drags, keyframes) while the step type matches; keep delay and
+        // scroll history only when filterStepKept says it is the same step.
+        enum class Keep { Nothing, Pictures, All };
+        std::vector<Keep> keep(filters.size(), Keep::Nothing);
+        bool sameKinds = filters.size() == s.filters.size();
+        for (size_t i = 0; i < filters.size(); ++i) {
+            if (i < s.filters.size() && s.filters[i].type == filters[i].type)
+                keep[i] = filterStepKept(s.filters, filters, i) ? Keep::All : Keep::Pictures;
+            else
+                sameKinds = false;
+        }
+        decltype(s.steps) next(filters.size());
+        for (size_t i = 0; i < filters.size(); ++i) {
+            if (keep[i] == Keep::Nothing) continue;
+            next[i] = std::move(s.steps[i]);
+            if (keep[i] == Keep::All) continue;
+            next[i].held.clear();
+            next[i].started = false;
+            next[i].origin = 0;
+            next[i].pushed = ~0ull;
+        }
         s.filters = filters;
         s.steps = std::move(next);
         s.filtered = false;
-        m_filterMs.erase(id);  // another chain: measured afresh
+        if (!sameKinds) m_filterMs.erase(id);  // another chain: measured afresh
     }
     void renderSourceFilters(int id, double seconds) override;
 
@@ -1139,6 +1188,7 @@ private:
     std::unordered_map<int, double> m_filterMs;  // each chain's time, smoothed
     HdrLevels m_levels;
     FrameF m_canvas;
+    std::string m_note;
     int m_nextId = 1;
 };
 
@@ -1594,7 +1644,7 @@ void CpuEngine::renderSourceFilters(int id, double seconds) {
             const double due = seconds - f.delayMs / 1000.0;
             if (f.type == VideoFilterType::RenderDelay || fresh || st.held.empty()) {
                 while (st.held.size() >= 2 && st.held[1].second <= due) st.held.pop_front();
-                while (st.held.size() >= filterDelayCapacity(cur->width, cur->height)) st.held.pop_front();
+                while (st.held.size() >= filterDelayCapacity(cur->width, cur->height, 16)) st.held.pop_front();
                 st.held.emplace_back(*cur, seconds);
             }
             while (st.held.size() >= 2 && st.held[1].second <= due) st.held.pop_front();
@@ -1636,18 +1686,21 @@ void CpuEngine::renderSourceFilters(int id, double seconds) {
             runStep(*first, st.mid, f, filterParams(f, cur->width, cur->height, 0, 0));
             runStep(blur ? st.mid : *cur, st.out, f, filterParams(f, cur->width, cur->height, 0, 1), blur ? nullptr : &st.mid);
         } else if (f.type == VideoFilterType::GradePlan) {
-            if (f.plan) runPlan(*f.plan, *cur, st.out, st.regs, [&st](const FrameF &from, const GradeOp &op, size_t index, FrameF &found) {
-                if (st.people.size() <= index) st.people.resize(index + 1);
-                CpuSource::Step &own = st.people[index];
-                VideoFilter person;
-                person.type = VideoFilterType::RemoveBackground;
-                person.quality = op.channel;
-                person.tighten = op.amount;
-                if (!findPeople(from, own, person, true)) return false;
-                found = own.out;
-                return true;
-            });
-            else copyFrame(st.out, *cur);
+            if (f.plan) {
+                size_t neededPeople = 0;
+                for (const GradeOp &op : f.plan->ops)
+                    if (op.kind == GradeOp::Kind::People) ++neededPeople;
+                if (st.people.size() > neededPeople) st.people.resize(neededPeople);
+                runPlan(*f.plan, *cur, st.out, st.regs, [&st](const FrameF &from, const GradeOp &op, size_t index) -> const FrameF * {
+                    if (st.people.size() <= index) st.people.resize(index + 1);
+                    CpuSource::Step &own = st.people[index];
+                    VideoFilter person;
+                    person.type = VideoFilterType::RemoveBackground;
+                    person.quality = op.channel;
+                    person.tighten = op.amount;
+                    return findPeople(from, own, person, true) ? &own.out : nullptr;
+                });
+            } else copyFrame(st.out, *cur);
         } else if (f.type == VideoFilterType::Program) {
             // The program's own CPU maths on a copy, rows shared out (the
             // copy too: each block copies its rows, then works on them).
@@ -1687,14 +1740,14 @@ void CpuEngine::renderSourceFilters(int id, double seconds) {
 std::unique_ptr<Engine> createCpuEngine() { return std::make_unique<CpuEngine>(); }
 
 std::unique_ptr<Engine> Engine::create(Mode mode, int deviceIndex) {
+    std::string why;
     if (mode != Mode::Cpu) {
-        std::string why;
         if (auto gpu = createVulkanEngine(deviceIndex, &why))
             return gpu;
         if (mode == Mode::Vulkan)
             return nullptr;
     }
-    return createCpuEngine();
+    return std::make_unique<CpuEngine>(std::move(why));
 }
 
 }  // namespace engine

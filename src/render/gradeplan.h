@@ -13,8 +13,8 @@
 #include <memory>
 
 namespace render {
-// Null with `error` when the grade has something the engine does not draw
-// yet (an external matte).
+// Null with `error` when the grade cannot be compiled for the engine (for
+// example, a missing or invalid node LUT or transform).
 std::shared_ptr<const engine::GradePlan> gradePlan(const QVariantMap &grade, int frame, int width, QString *error);
 // Whether a grade has anything to do (any enabled node, or a view node).
 bool gradeActive(const QVariantMap &grade);

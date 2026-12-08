@@ -36,7 +36,7 @@ void Backend::setupLuts() {
         }
         sendPendingLutPreview();
     });
-    connect(this, &Backend::projectChanged, this, &Backend::clearLutPreview);
+    connect(this, &Backend::projectPlaybackReset, this, &Backend::clearLutPreview);
 }
 
 void Backend::chooseLutFile() {

@@ -369,11 +369,23 @@ void PlayerWorker::decodeAngles(const QStringList &paths, const QList<int> &fram
         // Keep decoders only for the angles asked about — a new multicam clip
         // under the playhead swaps the set.
         for (auto it = bench->players.begin(); it != bench->players.end();) {
-            if (!paths.contains(it.key()))
+            if (!paths.contains(it.key())) {
+                bench->refused.remove(it.key());
+                if (bench->activePath == it.key()) {
+                    bench->activePath.clear();
+                    if (bench->timeline) bench->timeline->clear();
+                }
                 it = bench->players.erase(it);
-            else
+            } else {
                 ++it;
+            }
         }
+        const bool allowEngine = qEnvironmentVariable("OMAEDIT_SOURCE_VIEWER") != QLatin1String("native")
+            && render::engineRenderingRequested();
+        QVariantMap angleProject = project;
+        angleProject[QStringLiteral("custom")] = false;
+        const QString resolvedMode = mode.isEmpty() ? QStringLiteral("original") : mode;
+        const int decoderSources = qBound(4, int(paths.size()), 16);
         QList<QImage> out;
         for (int i = 0; i < paths.size(); ++i) {
             const int frame = frames.value(i, -1);
@@ -392,16 +404,77 @@ void PlayerWorker::decodeAngles(const QStringList &paths, const QList<int> &fram
                     continue;
                 }
             }
-            player->setInputTransform(sources.value(path).toMap());
-            player->setWorkingManagement(managements.value(i));
-            player->drawOnEngine(path, project, sources, mode);
+            const QVariantMap management = managements.value(i);
+            const QVariantMap sourceSettings = sources.value(path).toMap();
+            const int targetFrame = qBound(0, frame, qMax(0, player->frameCount() - 1));
             const int width = qMin(480, player->width());
-            if (display.isValid() && width > 0)
-                player->setViewerDraw(QSize(width, qMax(1, qRound(double(width) * player->height() / player->width()))), display);
-            else
-                player->setViewerDraw({}, {});
-            const MediaPlayer::Decoded decoded = player->decodeAt(qMin(frame, player->frameCount() - 1), false);
-            QImage image = decoded.working.isNull() ? decoded.image : decoded.picture();
+            const QSize drawSize = display.isValid() && width > 0 && player->width() > 0
+                ? QSize(width, qMax(1, qRound(double(width) * player->height() / player->width()))) : QSize();
+            QImage image;
+            bool engineAttempted = false;
+            const QVariantMap meta = player->metadata();
+            const bool rawSensor = meta.value(QStringLiteral("videoCodec")).toString() == QLatin1String("prores_raw")
+                || meta.value(QStringLiteral("pixelFormat")).toString().contains(QLatin1String("bayer"));
+            const bool canUseEngine = allowEngine && !bench->refused.contains(path) && !rawSensor
+                && player->width() > 0 && player->height() > 0 && !path.startsWith(QLatin1String("color:"))
+                && management.value(QStringLiteral("enabled")).toBool()
+                && management.value(QStringLiteral("engine")) == QLatin1String("ocio");
+            if (canUseEngine) {
+                engineAttempted = true;
+                if (!bench->timeline)
+                    bench->timeline = std::make_unique<Timeline>();
+                Timeline *timeline = bench->timeline.get();
+                if (bench->activeDecoderSources != decoderSources) {
+                    timeline->setDecoderLimits(decoderSources, 256LL << 20, 0, 1);
+                    bench->activeDecoderSources = decoderSources;
+                }
+                const bool same = bench->activePath == path && bench->activeMode == resolvedMode
+                    && bench->activeProject == angleProject && bench->activeSource == sourceSettings
+                    && bench->activeManagement == management;
+                bool configured = same;
+                if (!same) {
+                    bench->activePath.clear();
+                    timeline->clear();
+                    timeline->setProjectSettings(angleProject);
+                    QVariantMap angleSources = sources;
+                    QVariantMap own = sourceSettings;
+                    if (own.contains(QStringLiteral("forceFps"))) {
+                        own.remove(QStringLiteral("forceFps"));
+                        angleSources[path] = own;
+                    }
+                    timeline->setMediaSources(angleSources, resolvedMode);
+                    configured = timeline->append(path, -1, -1, 1.0, false, true)
+                        && (management == ColourPipeline::effective({})
+                            || timeline->setGradeAt(0, 0, QVariantMap{{QStringLiteral("management"), management}}))
+                        && timeline->frameCount() == player->frameCount()
+                        && std::abs(timeline->fps() - player->fps()) <= 1e-6
+                        && timeline->engineRendering();
+                    if (configured) {
+                        bench->activePath = path;
+                        bench->activeMode = resolvedMode;
+                        bench->activeProject = angleProject;
+                        bench->activeSource = sourceSettings;
+                        bench->activeManagement = management;
+                    } else {
+                        timeline->clear();
+                    }
+                }
+                if (configured) {
+                    timeline->setDrawSize(drawSize);
+                    timeline->setShownAs(drawSize.isValid() ? display : QVariant());
+                    const auto resetDraw = qScopeGuard([timeline] { timeline->setDrawSize({}); timeline->setShownAs({}); });
+                    const MediaPlayer::Decoded decoded = timeline->decodeAt(targetFrame, false);
+                    image = decoded.working.isNull() ? decoded.image : decoded.picture();
+                }
+            }
+            if (image.isNull()) {
+                player->setInputTransform(sourceSettings);
+                player->setWorkingManagement(management);
+                const MediaPlayer::Decoded decoded = player->decodeAt(targetFrame, false);
+                image = decoded.working.isNull() ? decoded.image : decoded.picture();
+                if (engineAttempted && !image.isNull())
+                    bench->refused.insert(path);
+            }
             if (!image.isNull() && image.width() > 480)
                 image = image.scaledToWidth(480, Qt::SmoothTransformation);
             out.append(image);

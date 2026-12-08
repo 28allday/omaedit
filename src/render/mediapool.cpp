@@ -41,7 +41,12 @@ QImage Picture::rgba64(SwsContext **converter, QString *error) const {
         const bool ok = cpu && av_hwframe_transfer_data(cpu, frame, 0) >= 0 && av_frame_copy_props(cpu, frame) >= 0
                         && pictureFromFrame(cpu, inMemory, converter, error);
         av_frame_free(&cpu);
-        return ok ? inMemory.rgba64(converter, error) : QImage();
+        if (!ok) return {};
+        if (inMemory.kind == Kind::Yuv) {
+            inMemory.yuv.matrix = yuv.matrix;
+            inMemory.yuv.reduce = yuv.reduce;
+        }
+        return inMemory.rgba64(converter, error);
     }
     const auto *desc = av_pix_fmt_desc_get(AVPixelFormat(frame->format));
     *converter = sws_getCachedContext(*converter, frame->width, frame->height, AVPixelFormat(frame->format), frame->width,
@@ -256,11 +261,17 @@ bool Picture::download(QString *error) {
         return false;
     }
     const double at = seconds;
+    const engine::YuvMatrix matrix = yuv.matrix;
+    const int reduce = yuv.reduce;
     SwsContext *converter = nullptr;
     const bool ok = pictureFromFrame(cpu, *this, &converter, error);
     sws_freeContext(converter);
     av_frame_free(&cpu);
     seconds = at;
+    if (ok && kind == Kind::Yuv) {
+        yuv.matrix = matrix;
+        yuv.reduce = reduce;
+    }
     return ok;
 }
 
@@ -275,8 +286,13 @@ bool Picture::upload(engine::Engine &e, int source, bool encoded) const {
         AVFrame *cpu = av_frame_alloc();
         SwsContext *converter = nullptr;
         QString why;
-        const bool ok = cpu && av_hwframe_transfer_data(cpu, frame, 0) >= 0 && av_frame_copy_props(cpu, frame) >= 0
-                        && pictureFromFrame(cpu, inMemory, &converter, &why) && inMemory.upload(e, source, encoded);
+        bool ok = cpu && av_hwframe_transfer_data(cpu, frame, 0) >= 0 && av_frame_copy_props(cpu, frame) >= 0
+                  && pictureFromFrame(cpu, inMemory, &converter, &why);
+        if (ok && inMemory.kind == Kind::Yuv) {
+            inMemory.yuv.matrix = yuv.matrix;
+            inMemory.yuv.reduce = yuv.reduce;
+        }
+        ok = ok && inMemory.upload(e, source, encoded);
         sws_freeContext(converter);
         av_frame_free(&cpu);
         return ok;

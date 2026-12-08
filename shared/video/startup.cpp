@@ -258,7 +258,7 @@ QVariantMap configureDecoding(const QString &drawingDevice) {
     const auto key = cacheKey(preference, device, drawingDevice);
     const auto cached = QSettings().value("hardware/decodeQualification").toMap();
     const auto age = QDateTime::currentSecsSinceEpoch() - cached.value("checkedAt").toLongLong();
-    if (cached.value("key").toString() == key && age >= 0 && age < 86400) {
+    if (cached.value("key").toString() == key) {
         const auto previous = cached.value("report").toMap();
         const auto backend = previous.value("selected").toString();
         if (backend == "software" || backend == "vulkan" || backend == "vaapi" || backend == "nvdec") {
@@ -267,7 +267,7 @@ QVariantMap configureDecoding(const QString &drawingDevice) {
             for (auto it = launchContext.begin(); it != launchContext.end(); ++it)
                 report[it.key()] = it.value();
             report["cached"] = true;
-            report["cacheAgeSeconds"] = age;
+            report["cacheAgeSeconds"] = std::max<qint64>(0, age);
             DecodeOptions options;
             options.backend = backend;
             options.device = previous.value("device").toString();
@@ -321,8 +321,8 @@ QVariantMap configureDecoding(const QString &drawingDevice) {
     QVariantList checked;
     DecodeOptions selected;
     for (const auto &candidate : candidates) {
-        // A qualified Vulkan decoder is the choice; the others are fallbacks.
-        if (selected.backend == "vulkan" && candidate.backend != "vulkan")
+        // Stop once a hardware decoder qualifies (candidates are already in priority order).
+        if (selected.backend != "software")
             break;
         const int remaining = 7000 - int(deadline.elapsed());
         if (remaining <= 0)

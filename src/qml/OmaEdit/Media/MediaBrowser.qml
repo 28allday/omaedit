@@ -150,60 +150,65 @@ Item {
             Loader {
                 anchors.fill: parent
                 anchors.margins: grid.listMode ? 0 : Theme.s1
+                readonly property Item cellItem: cell
                 sourceComponent: grid.filmMode ? filmRow : grid.listMode ? listRow : card
             }
+        }
+    }
 
-            Component {
-                id: card
-                MediaCard {
-                    objectName: "sourceCard:" + cell.libraryIndex
-                    entry: cell.entry
-                    selected: cell.isSelected
-                    current: cell.libraryIndex === root.currentIndex
-                    used: cell.isUsed
-                    skimEnabled: root.skimEnabled
-                    skimThumb: root.skimResult.libraryId === cell.entry.libraryId ? root.skimResult.thumb || "" : ""
-                    stackCount: root.stackCounts[cell.entry.stackId] || 0
-                    onSkimmed: function (frame) { root.skimmed(cell.libraryIndex, frame) }
-                    onStackOpened: root.stackOpened(cell.entry.stackId)
-                    durationText: root.durationLabel(entry)
-                    resolutionText: root.resLabel(entry)
-                    fpsText: root.fpsLabel(entry)
-                    onActivated: function (modifiers) { grid.forceActiveFocus(); root.rowActivated(cell.libraryIndex, modifiers) }
-                    onOpened: root.rowOpened(cell.libraryIndex)
-                    onContextRequested: root.rowContextRequested(cell.libraryIndex)
-                }
-            }
-            Component {
-                id: filmRow
-                FilmstripRow {
-                    objectName: "mediaFilmstrip:" + cell.libraryIndex
-                    entry: cell.entry; selected: cell.isSelected
-                    skimEnabled: root.skimEnabled
-                    skimThumb: root.skimResult.libraryId === cell.entry.libraryId ? root.skimResult.thumb || "" : ""
-                    onActivated: function (modifiers) { root.rowActivated(cell.libraryIndex, modifiers) }
-                    onOpened: root.rowOpened(cell.libraryIndex)
-                    onContextRequested: root.rowContextRequested(cell.libraryIndex)
-                    onSkimmed: function (frame) { root.skimmed(cell.libraryIndex, frame) }
-                    onRangeSelected: function (first, last) { root.rangeSelected(cell.libraryIndex, first, last) }
-                }
-            }
-            Component {
-                id: listRow
-                MediaListRow {
-                    entry: cell.entry
-                    selected: cell.isSelected
-                    used: cell.isUsed
-                    durationText: root.durationLabel(entry)
-                    resolutionText: root.resLabel(entry)
-                    fpsText: root.fpsLabel(entry)
-                    createdText: root.createdLabel(entry)
-                    sizeText: root.sizeLabel(entry)
-                    onActivated: function (modifiers) { grid.forceActiveFocus(); root.rowActivated(cell.libraryIndex, modifiers) }
-                    onOpened: root.rowOpened(cell.libraryIndex)
-                    onContextRequested: root.rowContextRequested(cell.libraryIndex)
-                }
-            }
+    Component {
+        id: card
+        MediaCard {
+            readonly property var cell: parent ? parent.cellItem : null
+            objectName: "sourceCard:" + (cell ? cell.libraryIndex : -1)
+            entry: cell ? cell.entry : ({})
+            selected: cell ? cell.isSelected : false
+            current: cell ? cell.libraryIndex === root.currentIndex : false
+            used: cell ? cell.isUsed : false
+            skimEnabled: root.skimEnabled
+            skimThumb: cell && root.skimResult.libraryId === cell.entry.libraryId ? root.skimResult.thumb || "" : ""
+            stackCount: cell ? root.stackCounts[cell.entry.stackId] || 0 : 0
+            onSkimmed: function (frame) { if (cell) root.skimmed(cell.libraryIndex, frame) }
+            onStackOpened: if (cell) root.stackOpened(cell.entry.stackId)
+            durationText: root.durationLabel(entry)
+            resolutionText: root.resLabel(entry)
+            fpsText: root.fpsLabel(entry)
+            onActivated: function (modifiers) { grid.forceActiveFocus(); if (cell) root.rowActivated(cell.libraryIndex, modifiers) }
+            onOpened: if (cell) root.rowOpened(cell.libraryIndex)
+            onContextRequested: if (cell) root.rowContextRequested(cell.libraryIndex)
+        }
+    }
+    Component {
+        id: filmRow
+        FilmstripRow {
+            readonly property var cell: parent ? parent.cellItem : null
+            objectName: "mediaFilmstrip:" + (cell ? cell.libraryIndex : -1)
+            entry: cell ? cell.entry : ({})
+            selected: cell ? cell.isSelected : false
+            skimEnabled: root.skimEnabled
+            skimThumb: cell && root.skimResult.libraryId === cell.entry.libraryId ? root.skimResult.thumb || "" : ""
+            onActivated: function (modifiers) { if (cell) root.rowActivated(cell.libraryIndex, modifiers) }
+            onOpened: if (cell) root.rowOpened(cell.libraryIndex)
+            onContextRequested: if (cell) root.rowContextRequested(cell.libraryIndex)
+            onSkimmed: function (frame) { if (cell) root.skimmed(cell.libraryIndex, frame) }
+            onRangeSelected: function (first, last) { if (cell) root.rangeSelected(cell.libraryIndex, first, last) }
+        }
+    }
+    Component {
+        id: listRow
+        MediaListRow {
+            readonly property var cell: parent ? parent.cellItem : null
+            entry: cell ? cell.entry : ({})
+            selected: cell ? cell.isSelected : false
+            used: cell ? cell.isUsed : false
+            durationText: root.durationLabel(entry)
+            resolutionText: root.resLabel(entry)
+            fpsText: root.fpsLabel(entry)
+            createdText: root.createdLabel(entry)
+            sizeText: root.sizeLabel(entry)
+            onActivated: function (modifiers) { grid.forceActiveFocus(); if (cell) root.rowActivated(cell.libraryIndex, modifiers) }
+            onOpened: if (cell) root.rowOpened(cell.libraryIndex)
+            onContextRequested: if (cell) root.rowContextRequested(cell.libraryIndex)
         }
     }
 

@@ -131,12 +131,23 @@ MediaWorkspace {
     }
 
     Connections {
+        target: backend
+        function onProjectPlaybackReset() { mediaPage.resetProjectViewState() }
+    }
+    Connections {
         target: backend.mediaTasks
         function onPathsChosen(purpose, paths) { if (purpose === "provider-manifest" && paths.length) backend.startMediaTask("providerManifest", [paths[0]], {}) }
     }
     // The Edit page and this one share the primary selection.
     currentIndex: win.selectedLibraryIndex
-    onCurrentIndexChanged: if (currentIndex !== win.selectedLibraryIndex) win.selectedLibraryIndex = currentIndex
+    onCurrentIndexEdited: function (i) {
+        if (win.selectedLibraryIndex !== i) win.selectedLibraryIndex = i
+        mediaPage.currentIndex = Qt.binding(function () { return win.selectedLibraryIndex })
+    }
+    onCurrentIndexChanged: {
+        if (currentIndex !== win.selectedLibraryIndex) win.selectedLibraryIndex = currentIndex
+        mediaPage.currentIndex = Qt.binding(function () { return win.selectedLibraryIndex })
+    }
 
     skimResult: backend.mediaPreviews.skim || ({})
     gangEnabled: backend.mediaGang
@@ -293,9 +304,9 @@ MediaWorkspace {
         C.MenuSeparator {}
         Ui.ContextMenu {
             title: qsTr("Add to Timeline")
-            Ui.MenuAction { text: qsTr("Append to Timeline"); shortcut: "E"; onTriggered: Ui.Commands.trigger("edit.append") }
-            Ui.MenuAction { text: qsTr("Insert at Playhead"); shortcut: "W"; onTriggered: Ui.Commands.trigger("edit.insert") }
-            Ui.MenuAction { text: qsTr("Overwrite at Playhead"); shortcut: "D"; onTriggered: Ui.Commands.trigger("edit.overwrite") }
+            Ui.MenuAction { text: qsTr("Append to Timeline"); commandId: "edit.append"; onTriggered: Ui.Commands.trigger("edit.append") }
+            Ui.MenuAction { text: qsTr("Insert at Playhead"); commandId: "edit.insert"; onTriggered: Ui.Commands.trigger("edit.insert") }
+            Ui.MenuAction { text: qsTr("Overwrite at Playhead"); commandId: "edit.overwrite"; onTriggered: Ui.Commands.trigger("edit.overwrite") }
         }
         Ui.ContextMenu {
             title: qsTr("Organise")

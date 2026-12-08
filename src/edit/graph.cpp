@@ -204,6 +204,17 @@ void refreshTractor(const std::shared_ptr<Bag> &t) {
     t->setNumber("out", length - 1);
 }
 
+const char *valueText(const Value *v) {
+    if (!v) return nullptr;
+    switch (v->type) {
+    case Value::Text: return v->text.constData();
+    case Value::Int: v->shown = QByteArray::number(v->i); return v->shown.constData();
+    case Value::Int64: v->shown = QByteArray::number(qlonglong(v->l)); return v->shown.constData();
+    case Value::Double: v->shown = QByteArray::number(v->d, 'g', 6); return v->shown.constData();
+    default: return nullptr;
+    }
+}
+
 }  // namespace
 
 // ── Profile ─────────────────────────────────────────────────────────────
@@ -214,16 +225,7 @@ Properties::Properties() : d(newBag()) {}
 Properties::~Properties() = default;
 
 const char *Properties::get(const char *name) const {
-    if (!d) return nullptr;
-    const Value *v = d->find(name);
-    if (!v) return nullptr;
-    switch (v->type) {
-    case Value::Text: return v->text.constData();
-    case Value::Int: v->shown = QByteArray::number(v->i); return v->shown.constData();
-    case Value::Int64: v->shown = QByteArray::number(qlonglong(v->l)); return v->shown.constData();
-    case Value::Double: v->shown = QByteArray::number(v->d, 'g', 6); return v->shown.constData();
-    default: return nullptr;
-    }
+    return d ? valueText(d->find(name)) : nullptr;
 }
 
 int Properties::get_int(const char *name) const { return d ? d->number(name) : 0; }
@@ -319,7 +321,7 @@ const char *Properties::get_name(int index) const {
 }
 
 const char *Properties::get(int index) const {
-    return d && index >= 0 && index < count() ? get(d->values[size_t(index)].first.constData()) : nullptr;
+    return d && index >= 0 && index < count() ? valueText(&d->values[size_t(index)].second) : nullptr;
 }
 
 void Properties::pass_values(const Properties &other, const char *prefix) {
@@ -369,6 +371,14 @@ int Service::filter_count() const { return d ? int(d->filters.size()) : 0; }
 Filter *Service::filter(int index) const {
     if (!d || index < 0 || index >= filter_count()) return nullptr;
     return new Filter(d->filters[size_t(index)]);
+}
+
+void Service::forEachFilter(const std::function<void(Filter &)> &fn) const {
+    if (!d || !fn) return;
+    for (const auto &bag : d->filters) {
+        Filter f(bag);
+        if (f.is_valid()) fn(f);
+    }
 }
 
 // ── Filter ──────────────────────────────────────────────────────────────

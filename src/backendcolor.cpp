@@ -49,7 +49,7 @@ void Backend::setupColorTools() {
             emit applyColorMaskRequested(m_maskTarget, path);
         m_maskTarget.clear();
     });
-    connect(this, &Backend::projectChanged, this, &Backend::cancelColorMask);
+    connect(this, &Backend::projectPlaybackReset, this, &Backend::cancelColorMask);
     connect(this, &Backend::shareColorRequested, m_worker, &PlayerWorker::shareColor);
     m_nodePresets = QSettings().value(QStringLiteral("color/nodePresets")).toList();
     connect(this, &Backend::colorAssetChosen, this, [this](const QString &action, const QString &path) {
@@ -101,7 +101,7 @@ void Backend::setupColorTools() {
                 }
                 sendEffectPreview();
             });
-    connect(this, &Backend::projectChanged, this, &Backend::clearEffectPreview);
+    connect(this, &Backend::projectPlaybackReset, this, &Backend::clearEffectPreview);
     connect(this, &Backend::colorMatteRequested, m_worker, &PlayerWorker::colorMatte);
     connect(m_worker, &PlayerWorker::colorMatteReady, this,
             [this](int request, const QImage &image, const QString &error) {
@@ -114,7 +114,7 @@ void Backend::setupColorTools() {
                 }
                 sendColorMatte();
             });
-    connect(this, &Backend::projectChanged, this, &Backend::clearColorMatte);
+    connect(this, &Backend::projectPlaybackReset, this, &Backend::clearColorMatte);
 }
 void Backend::requestEffectPreview(int track, int index, int frame, bool matte, int width, int height) {
     ++m_effectPreviewSerial;

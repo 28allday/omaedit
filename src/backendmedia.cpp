@@ -643,22 +643,38 @@ void Backend::preferMediaProxy(const QVariantList &indexes, bool on) {
 
 void Backend::refreshMediaStatus() {
     // stat() on a dropped network mount blocks: look on the pool, apply here.
-    if (m_mediaStatusPending)
+    if (m_mediaStatusPending || !m_interchangePool)
         return;
     QList<QPair<QString, QString>> wanted; // path, proxy
+    QSet<QString> proxyPaths;
     for (const QVariant &v : std::as_const(m_library)) {
         const QVariantMap entry = v.toMap();
+        const QString proxy = entry.value(QStringLiteral("proxyPath")).toString();
+        if (!proxy.isEmpty()) proxyPaths.insert(proxy);
         if (!entry.value(QStringLiteral("multicam")).toBool())
-            wanted.append({entry.value(QStringLiteral("path")).toString(), entry.value(QStringLiteral("proxyPath")).toString()});
+            wanted.append({entry.value(QStringLiteral("path")).toString(), proxy});
     }
+    QStringList referenced;
+    for (const QString &path : MediaRefs::paths(QVariantList{QVariant(m_library), QVariant(m_timeline), QVariant(m_connected), QVariant(m_sequences)}))
+        if (QFileInfo(path).isAbsolute() && !proxyPaths.contains(path))
+            referenced.append(path);
+    const int gen = m_mediaGeneration;
     m_mediaStatusPending = true;
-    m_interchangePool->start([this, wanted] {
+    m_interchangePool->start([this, wanted, referenced, gen] {
         QHash<QString, QPair<bool, bool>> found; // path|proxy → offline, proxy available
         for (const auto &[path, proxy] : wanted)
             found.insert(path + QLatin1Char('|') + proxy,
                          {QFileInfo(path).isAbsolute() && !QFileInfo::exists(path), !proxy.isEmpty() && QFileInfo::exists(proxy)});
-        QMetaObject::invokeMethod(this, [this, found] {
+        QHash<QString, bool> availability;
+        for (const QString &path : referenced)
+            availability.insert(path, QFileInfo::exists(path));
+        QMetaObject::invokeMethod(this, [this, found = std::move(found), availability = std::move(availability), gen]() mutable {
             m_mediaStatusPending = false;
+            if (gen != m_mediaGeneration) {
+                emit mediaStatusRefreshed();
+                return;
+            }
+            m_mediaAvailability = std::move(availability);
             bool changed = false;
             for (int i = 0; i < m_library.size(); ++i) {
                 QVariantMap entry = m_library.at(i).toMap();
@@ -670,6 +686,7 @@ void Backend::refreshMediaStatus() {
                 entry.insert(QStringLiteral("offline"), offline); entry.insert(QStringLiteral("proxy"), available); m_library[i] = entry; changed = true;
             }
             if (changed) { m_lastMediaSources.clear(); emit libraryChanged(); }
+            else refreshMediaHealth();
             emit mediaStatusRefreshed();
         }, Qt::QueuedConnection);
     });

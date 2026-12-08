@@ -98,11 +98,12 @@ AppMenu {
     MenuSeparator {}
 
     KeyMenuItem {
-        readonly property bool isDisabled: win.selectedTimelineIndex >= 0 && win.selectedTimelineIndex < backend.timeline.length && backend.timeline[win.selectedTimelineIndex].disabled
+        readonly property var selectedEntry: win.selection.selectedClip()
+        readonly property bool isDisabled: selectedEntry !== null && selectedEntry.disabled === true
 
         text: isDisabled ? qsTr("Enable Clip") : qsTr("Disable Clip")
         kbd: Ui.Commands.hint(commandId)
-        enabled: (win.selectedTimelineIndex >= 0) && (!registeredCommand || registeredCommand.available)
+        enabled: selectedEntry !== null && (!registeredCommand || registeredCommand.available)
         onTriggered: Ui.Commands.trigger(commandId)
         commandId: "edit.toggle-enabled"
     }

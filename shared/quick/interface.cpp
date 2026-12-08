@@ -1,6 +1,10 @@
 #include "interface.h"
 #include "offscreen.h"
 #include "imagesurface.h"
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QQuickWindow>
 #include <QSettings>
@@ -25,6 +29,52 @@ public:
         return false;
     }
 };
+QString readTrimmed(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.read(256)).trimmed() : QString();
+}
+void hashFileStamp(QCryptographicHash &hash, const QString &path) {
+    const QFileInfo info(path);
+    hash.addData(path.toUtf8());
+    hash.addData("\n", 1);
+    if (!info.exists())
+        return;
+    hash.addData(info.canonicalFilePath().toUtf8());
+    hash.addData(QByteArray::number(info.size()));
+    hash.addData(QByteArray::number(info.lastModified().toMSecsSinceEpoch()));
+    hash.addData("\n", 1);
+}
+QString interfaceProbeCacheKey() {
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    const auto add = [&](const QString &label, const QString &value) {
+        hash.addData(label.toUtf8());
+        hash.addData("=", 1);
+        hash.addData(value.toUtf8());
+        hash.addData("\n", 1);
+    };
+    add("version", "1");
+    hashFileStamp(hash, QCoreApplication::applicationFilePath());
+    add("qtRuntime", QString::fromLatin1(qVersion()));
+    add("qtBuild", QStringLiteral(QT_VERSION_STR));
+    add("platform", QGuiApplication::platformName());
+    for (const char *var : {"WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_TYPE", "DRI_PRIME",
+                            "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT",
+                            "LD_LIBRARY_PATH", "LD_PRELOAD"})
+        add(QString::fromLatin1(var), qEnvironmentVariable(var));
+    add("kernel", readTrimmed("/proc/sys/kernel/osrelease"));
+    hashFileStamp(hash, "/usr/lib/libvulkan.so.1");
+    for (const char *dir : {"/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"})
+        for (const auto &entry : QDir(dir).entryInfoList(QDir::Files, QDir::Name))
+            hashFileStamp(hash, entry.filePath());
+    for (const auto &name : QDir("/dev/dri").entryList({"renderD*"}, QDir::System | QDir::Files, QDir::Name)) {
+        const QString base = "/sys/class/drm/" + name + "/device/";
+        add(name + ".vendor", readTrimmed(base + "vendor"));
+        add(name + ".device", readTrimmed(base + "device"));
+        add(name + ".driver", QFileInfo(base + "driver").symLinkTarget());
+        add(name + ".srcversion", readTrimmed(base + "driver/module/srcversion"));
+    }
+    return QString::fromLatin1(hash.result().toHex());
+}
 }
 QString normalizedInterfacePreference(const QString &value){return value=="software"?value:value=="vulkan"?value:QString("auto");}
 QVariantMap interfaceStartup(){return qApp->property("omaedit.interfaceStartup").toMap();}
@@ -64,15 +114,26 @@ QVariantMap configureInterface() {
     const auto failure=QSettings().value("hardware/interfaceFailure").toString();
     if(!failure.isEmpty())return finish("software","A previous interface initialization failed; software retained. "+failure);
     if(QGuiApplication::platformName()=="offscreen" || QGuiApplication::platformName()=="minimal")return finish("software","Headless platform uses the software interface; Vulkan remains available to processing.");
+    const QString cacheKey=interfaceProbeCacheKey();
+    const QVariantMap cached=QSettings().value("hardware/interfaceProbeCache").toMap();
+    if(cached.value("key").toString()==cacheKey && cached.value("valid").toBool()) {
+        report["probe"]=cached.value("probe").toMap();
+        report["cached"]=true;
+        return finish("vulkan","Qt Quick Vulkan passed a cached render/readback check.");
+    }
     // RenderControl never exposes a native window. Keep the desktop platform:
     // Qt's offscreen platform has no QVulkanInstance implementation.
     QProcess probe;auto env=QProcessEnvironment::systemEnvironment();env.insert("MANGOHUD","0");env.insert("DISABLE_MANGOHUD","1");env.insert("QT_FORCE_STDERR_LOGGING","1");
     probe.setProcessEnvironment(env);probe.setProgram(QCoreApplication::applicationFilePath());probe.setArguments({"--omaedit-ui-probe","vulkan"});probe.start();
-    if(!probe.waitForStarted(1000) || !probe.waitForFinished(8000)) {probe.kill();probe.waitForFinished(1000);return finish("software","Qt Quick Vulkan startup probe timed out or could not start.");}
+    if(!probe.waitForStarted(1000) || !probe.waitForFinished(8000)) {probe.kill();probe.waitForFinished(1000);QSettings().remove("hardware/interfaceProbeCache");return finish("software","Qt Quick Vulkan startup probe timed out or could not start.");}
     const auto bytes=probe.readAllStandardOutput();const auto output=QJsonDocument::fromJson(bytes.size()<=65536?bytes:QByteArray{}).toVariant().toMap();
     report["probe"]=output;
-    if(probe.exitStatus()!=QProcess::NormalExit || probe.exitCode()!=0 || !output.value("valid").toBool() || output.value("renderer").toString()!="Vulkan")return finish("software","Qt Quick Vulkan startup probe failed; software retained.");
+    if(probe.exitStatus()!=QProcess::NormalExit || probe.exitCode()!=0 || !output.value("valid").toBool() || output.value("renderer").toString()!="Vulkan") {
+        QSettings().remove("hardware/interfaceProbeCache");
+        return finish("software","Qt Quick Vulkan startup probe failed; software retained.");
+    }
+    QSettings().setValue("hardware/interfaceProbeCache",QVariantMap{{"key",cacheKey},{"valid",true},{"probe",output}});
     return finish("vulkan","Qt Quick Vulkan passed an isolated render/readback check.");
 }
-void recordInterfaceFailure(const QString &reason){QSettings().setValue("hardware/interfaceFailure",reason.left(1024));auto info=interfaceStartup();info["initializationError"]=reason.left(1024);qApp->setProperty("omaedit.interfaceStartup",info);}
+void recordInterfaceFailure(const QString &reason){QSettings().setValue("hardware/interfaceFailure",reason.left(1024));QSettings().remove("hardware/interfaceProbeCache");auto info=interfaceStartup();info["initializationError"]=reason.left(1024);qApp->setProperty("omaedit.interfaceStartup",info);}
 }

@@ -9,6 +9,7 @@ Rectangle {
     id: root
 
     property var track: ({})            // a tracks[] entry (with mix)
+    property var buses: []              // [{id, name, mix}]
     property bool selected: false
     property bool current: false        // the record-armed one
     property var levels: ({})           // {in, post, out}
@@ -83,7 +84,18 @@ Rectangle {
                 hoverEnabled: true
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fsLabel
-                padding: 2
+                color: Theme.textPrimary
+                selectionColor: Theme.accent
+                selectedTextColor: Theme.accentText
+                verticalAlignment: TextInput.AlignVCenter
+                leftPadding: 2; rightPadding: 2; topPadding: 1; bottomPadding: 1
+                topInset: 0; bottomInset: 0; leftInset: 0; rightInset: 0
+                background: Rectangle {
+                    color: Theme.controlBg
+                    radius: Theme.rControl
+                    border.color: Theme.accent
+                    border.width: Theme.hairline
+                }
                 onAccepted: { root.renamed(text); visible = false }
                 onActiveFocusChanged: if (!activeFocus) visible = false
                 Keys.onEscapePressed: visible = false
@@ -118,6 +130,7 @@ Rectangle {
             }
             HoverHandler { id: flagHover }
             TapHandler { onTapped: flag.toggled() }
+            Tooltip { text: flag.tip; visible: flagHover.hovered && flag.tip !== "" }
         }
         Flag { objectName: "trackMute"; label: "M"; on: root.track.muted === true; onColor: Theme.warning; tip: qsTr("Mute"); onToggled: root.flagToggled("muted", !on) }
         Flag { objectName: "trackSolo"; label: "S"; on: root.track.solo === true; onColor: Theme.audio; tip: qsTr("Solo"); onToggled: root.flagToggled("solo", !on) }
@@ -135,6 +148,7 @@ Rectangle {
             Rectangle { anchors.centerIn: parent; width: 8; height: 8; radius: 4; color: root.armed ? Theme.textPrimary : Theme.recordArm }
             HoverHandler { id: armHover }
             TapHandler { onTapped: root.mixEdited("armed", !root.armed) }
+            Tooltip { text: qsTr("Record arm"); visible: armHover.hovered }
         }
         Rectangle { // input monitor
             width: 22
@@ -149,6 +163,7 @@ Rectangle {
             Icon { anchors.centerIn: parent; name: "headphones"; size: 12; color: root.monitor ? Theme.accentText : Theme.textSecondary }
             HoverHandler { id: monHover }
             TapHandler { onTapped: root.mixEdited("monitor", !root.monitor) }
+            Tooltip { text: qsTr("Input monitoring"); visible: monHover.hovered }
         }
         Rectangle { // role short label
             width: headerRow.width - 30 - 22 * 4 - 3 * 5
@@ -252,7 +267,7 @@ Rectangle {
 
     ContextMenu {
         id: menu
-        C.Menu {
+        ContextMenu {
             title: qsTr("Role")
             Repeater {
                 model: Theme.roleNames
@@ -265,7 +280,7 @@ Rectangle {
                 }
             }
         }
-        C.Menu {
+        ContextMenu {
             title: qsTr("Colour")
             Repeater {
                 model: Theme.labelNames
@@ -280,10 +295,19 @@ Rectangle {
             C.MenuSeparator {}
             MenuAction { text: qsTr("Role colour"); onTriggered: root.mixEdited("color", "") }
         }
-        C.Menu {
+        ContextMenu {
             title: qsTr("Output")
             MenuAction { text: qsTr("Master"); checkable: true; checked: root.mix.output === undefined || root.mix.output === "" || root.mix.output === "master"; onTriggered: root.mixEdited("output", "master") }
-            MenuAction { text: qsTr("Bus 1"); checkable: true; checked: root.mix.output === "bus1"; onTriggered: root.mixEdited("output", "bus1") }
+            Repeater {
+                model: root.buses.length > 0 ? root.buses : [{ id: "bus1", name: qsTr("Bus 1") }]
+                delegate: MenuAction {
+                    required property var modelData
+                    text: modelData.name
+                    checkable: true
+                    checked: root.mix.output === modelData.id
+                    onTriggered: root.mixEdited("output", modelData.id)
+                }
+            }
         }
         MenuAction { text: qsTr("Rename…"); iconName: "pencil"; onTriggered: { nameEditor.text = root.track.name; nameEditor.visible = true; nameEditor.forceActiveFocus(); nameEditor.selectAll() } }
         C.MenuSeparator {}

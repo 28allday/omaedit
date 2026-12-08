@@ -274,20 +274,29 @@ QVector<float> makeMask(const QImage &image, const QVariantMap &node, int frame)
     }
     auto *maskPixels = out.data();
     const bool alphaMatte = node.value("matteChannel") == "alpha";
+    const bool floatImage = image.format() == QImage::Format_RGBA32FPx4;
     constexpr int rowsPerBand = 32;
     Bands::run((h + rowsPerBand - 1) / rowsPerBand, [&](int band) {
-      for (int y = band * rowsPerBand; y < std::min(h, (band + 1) * rowsPerBand); ++y)
+      for (int y = band * rowsPerBand; y < std::min(h, (band + 1) * rowsPerBand); ++y) {
+        const auto *floatRow = floatImage ? reinterpret_cast<const float *>(image.constScanLine(y)) : nullptr;
         for (int x = 0; x < w; ++x) {
             double key = maskPixels[y * w + x];
             if (qualifierEnabled) {
-                const QColor c = image.pixelColor(x, y);
                 double d[3];
                 if (rgbQualifier) {
-                    d[0] = std::abs(c.redF() - pickedRed);
-                    d[1] = std::abs(c.greenF() - pickedGreen);
-                    d[2] = std::abs(c.blueF() - pickedBlue);
+                    if (floatRow) {
+                        const float *px = floatRow + x * 4;
+                        d[0] = std::abs(double(px[0]) - pickedRed);
+                        d[1] = std::abs(double(px[1]) - pickedGreen);
+                        d[2] = std::abs(double(px[2]) - pickedBlue);
+                    } else {
+                        const QColor c = image.pixelColor(x, y);
+                        d[0] = std::abs(c.redF() - pickedRed);
+                        d[1] = std::abs(c.greenF() - pickedGreen);
+                        d[2] = std::abs(c.blueF() - pickedBlue);
+                    }
                 } else {
-                    const QColor sample = c.toHsl();
+                    const QColor sample = image.pixelColor(x, y).toHsl();
                     double dh = std::abs(sample.hslHueF() - pickedHue);
                     d[0] = std::min(dh, 1 - dh);
                     d[1] = std::abs(sample.hslSaturationF() - pickedSat);
@@ -316,11 +325,12 @@ QVector<float> makeMask(const QImage &image, const QVariantMap &node, int frame)
             if (!matte.isNull()) {
                 const QColor c = matte.pixelColor(x, y);
                 key *= alphaMatte ? c.alphaF()
-                    : image.format()==QImage::Format_RGBA32FPx4 ? (11*c.redF()+16*c.greenF()+5*c.blueF())/32
+                    : floatImage ? (11*c.redF()+16*c.greenF()+5*c.blueF())/32
                     : qGray(c.rgb()) / 255.0;
             }
             maskPixels[y * w + x] = unit(key);
         }
+      }
       return true;
     });
     // Cleanup in preview-relative pixels, so the look scales with the frame.

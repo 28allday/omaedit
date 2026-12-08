@@ -61,7 +61,7 @@ Edit.InspectorPanel {
         titleItalic: entry.titleItalic, titleBg: entry.titleBg, titleOutline: entry.titleOutline,
         rotation: entry.rotation,
         flipH: entry.flipH, flipV: entry.flipV, freeze: entry.freeze,
-        audioMap: audioSrc().audioMap, normalize: audioSrc().normalize,
+        audioMap: audioSrc().audioMap, normalize: audioSrc().normalize, audioCurve: audioSrc().audioCurve,
         cropL: entry.cropL, cropR: entry.cropR, cropT: entry.cropT, cropB: entry.cropB,
         cropFeather: entry.cropFeather, cropInvert: entry.cropInvert,
         anchorX: entry.anchorX, anchorY: entry.anchorY, frameBlend: entry.frameBlend,
@@ -452,6 +452,11 @@ Edit.InspectorPanel {
     onFadeLengthsEdited: function (fadeIn, fadeOut) {
         if (trackSelected) backend.setConnectedFadeLengths(win.selectedConnectedIndex, fadeIn, fadeOut)
         else if (win.selectedTimelineIndex >= 0) backend.setFadeLengths(win.selectedTimelineIndex, fadeIn, fadeOut)
+    }
+    onAudioFadeCurveSelected: function (curve) {
+        if (audioMate >= 0) backend.setAudioFadeCurve(audioEntry.track, audioEntry.index, curve)
+        else if (trackSelected && entry) backend.setAudioFadeCurve(entry.track, entry.index, curve)
+        else if (win.selectedTimelineIndex >= 0) backend.setAudioFadeCurve(0, win.selectedTimelineIndex, curve)
     }
     onDissolveLengthEdited: function (frames) {
         if (trackSelected) backend.resizeConnectedDissolve(win.selectedConnectedIndex, frames)

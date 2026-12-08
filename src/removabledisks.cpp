@@ -358,30 +358,46 @@ void RemovableDisks::eject(const QString &object) {
     // Each filesystem on the drive comes off first, one after another, then
     // the drive itself; the first refusal stops the rest.
     // The chain holds itself only while a call is out: a refusal lets it go.
+    auto callFor = [this, object](const QString &target, const QString &interface, const QString &method,
+                                  const QString &label, const Done &done) {
+        QDBusMessage request = QDBusMessage::createMethodCall(QString::fromLatin1(Service), target, interface, method);
+        request << QVariantMap();
+        auto *watcher = new QDBusPendingCallWatcher(m_bus.asyncCall(request, kActionTimeoutMs), this);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, object, label, done] {
+            watcher->deleteLater();
+            const QDBusMessage reply = watcher->reply();
+            if (reply.type() != QDBusMessage::ReplyMessage) {
+                emit finished(object, QStringLiteral("eject"), false,
+                              plainError(watcher->error(), QStringLiteral("eject"), label), QString());
+                return;
+            }
+            done(reply);
+        });
+    };
     auto step = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak = step;
-    *step = [this, weak, mounted, object, name, drive, ejectable]() mutable {
+    *step = [this, weak, mounted, object, name, drive, ejectable, callFor]() mutable {
         const auto self = weak.lock();
         if (!self)
             return;
         if (!mounted.isEmpty()) {
             const QString next = mounted.takeFirst();
             const DiskOffer *part = offer(next);
-            call(next, kFilesystem, QStringLiteral("Unmount"), QStringLiteral("eject"), part ? part->name : name,
-                 [this, self, next](const QDBusMessage &) {
-                     for (DiskOffer &o : m_offers)
-                         if (o.object == next)
-                             o.mountPoints.clear();
-                     changedHere();
-                     (*self)();
-                 });
+            callFor(next, kFilesystem, QStringLiteral("Unmount"), part ? part->name : name,
+                    [this, self, next](const QDBusMessage &) {
+                        for (DiskOffer &o : m_offers)
+                            if (o.object == next)
+                                o.mountPoints.clear();
+                        changedHere();
+                        (*self)();
+                    });
             return;
         }
-        call(drive, kDrive, ejectable ? QStringLiteral("Eject") : QStringLiteral("PowerOff"), QStringLiteral("eject"), name,
-             [this, object, name](const QDBusMessage &) {
-                 emit finished(object, QStringLiteral("eject"), true, tr("%1 can be removed now.").arg(name), QString());
-                 m_settle.start();
-             });
+        callFor(drive, kDrive, ejectable ? QStringLiteral("Eject") : QStringLiteral("PowerOff"), name,
+                [this, object, name](const QDBusMessage &) {
+                    emit finished(object, QStringLiteral("eject"), true, tr("%1 can be removed now.").arg(name), QString());
+                    m_settle.start();
+                });
     };
     (*step)();
 }

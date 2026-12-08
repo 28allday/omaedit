@@ -56,6 +56,7 @@ Item {
     property int rangeIn: -1
     property int rangeOut: -1
     property var trackLevels: []
+    property var buses: []
     property var master: ({})
     property real masterLeft: -100
     property real masterRight: -100
@@ -422,6 +423,7 @@ Item {
                         AudioTrackControl {
                             objectName: "audioTrackControl:" + rowLoader.row.track.index
                             track: rowLoader.row.track !== undefined ? rowLoader.row.track : ({})
+                            buses: root.buses
                             selected: root.selectedTrack === track.index
                             current: root.recordTrack === track.index
                             levels: {
@@ -503,11 +505,6 @@ Item {
         boundsBehavior: Flickable.StopAtBounds
         interactive: root.tool === "hand"
         C.ScrollBar.vertical: ScrollBar {}
-        // Along the bottom, to move through the edit without the playhead.
-        C.ScrollBar.horizontal: ScrollBar {
-            objectName: "audioTimeScroll"
-            policy: lanes.contentWidth > lanes.width + 1 ? C.ScrollBar.AlwaysOn : C.ScrollBar.AsNeeded
-        }
 
         // Group tint bands + track row lines.
         Repeater {
@@ -843,7 +840,11 @@ Item {
                     border.width: Theme.selectionRing; border.color: Theme.dropInvalid
                     visible: fineGesture.active && fineGesture.problem !== ""
                 }
-                HoverHandler { id: clipHover; cursorShape: root.tool === "blade" ? Qt.SplitHCursor : (clipHover.point.position.x < Theme.wTrimHandle || clipHover.point.position.x > clipHost.width - Theme.wTrimHandle) ? Qt.SizeHorCursor : Qt.ArrowCursor }
+                HoverHandler {
+                    id: clipHover
+                    enabled: root.tool === "select"
+                    cursorShape: (clipHover.point.position.x < Theme.wTrimHandle || clipHover.point.position.x > clipHost.width - Theme.wTrimHandle) ? Qt.SizeHorCursor : Qt.ArrowCursor
+                }
             }
         }
 
@@ -915,6 +916,7 @@ Item {
         height: Theme.s3
         Rectangle { anchors.fill: parent; color: Theme.panelBg }
         ScrollBar {
+            objectName: "audioTimeScroll"
             anchors.left: parent.left
             anchors.leftMargin: Theme.wAudioTrackControl
             anchors.right: parent.right

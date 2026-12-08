@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 // The playback queue owns sample order; the output only accepts interleaved PCM
 // and reports its queued bytes. This boundary also permits a deterministic
@@ -109,13 +110,16 @@ private:
     std::condition_variable m_called;
     std::deque<std::function<void()>> m_pending;  // calls for the feeder thread, in order
     quint64 m_posted = 0, m_ran = 0;
-    mutable QMutex m_ring;         // guards the five below
-    QByteArray m_bytes;            // sound not yet given to the device
+    mutable QMutex m_ring;         // guards the seven below
+    std::vector<char> m_ringBuf;   // circular buffer of sound not yet given to the device
+    size_t m_head = 0;
+    size_t m_size = 0;
     qint64 m_written = 0;          // given to the device
     qint64 m_deviceHeld = 0;       // what the device held when last fed
     qint64 m_lead = 0;
     bool m_dryNow = false;
     // Feeder thread only.
+    std::vector<char> m_feedChunk;
     bool m_held = false, m_suspended = false;
     int m_unit = 4;
     std::atomic_bool m_open{false};

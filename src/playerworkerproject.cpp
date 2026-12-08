@@ -170,8 +170,13 @@ void PlayerWorker::sweepKeptMedia(const QStringList &documents, const QStringLis
 }
 
 void PlayerWorker::loadProject(const QString &path) {
-    if (exportActive())
+    if (exportActive()) {
+        // Answer the backend so m_sequencesEchoPending and m_projectLoadPending
+        // clear instead of wedging projectBusy() forever.
+        announceSequences();
+        emit projectLoaded(false, path, {}, {});
         return;
+    }
     setSpeed(0.0);
     QStringList library;
     const QVariantList before = m_timeline.entries();
@@ -181,6 +186,7 @@ void PlayerWorker::loadProject(const QString &path) {
     const bool replaced = ok || m_timeline.entries() != before;
     if (replaced) {
         ++m_projectGeneration;
+        m_imports.clear();
         if (m_render) finishRender(false); // a render of the old project has nowhere to land
         dropStabJob();
         dropTrackJob(); // the clip it was for has gone
@@ -212,6 +218,13 @@ void PlayerWorker::loadProject(const QString &path) {
     }
     if (ok) {
         m_sourceMode=false; m_preview.close(); m_previewPath.clear(); m_previewPos=0;
+        clearMediaPreviewCache();
+        m_anglePool.start([bench = m_angleBench] {
+            bench->players.clear();
+            bench->refused.clear();
+            bench->activePath.clear();
+            if (bench->timeline) bench->timeline->clear();
+        });
         m_loop=false; m_loopIn=m_loopOut=m_sourceLoopIn=m_sourceLoopOut=-1;
         // A new project starts a new history — stale snapshots of the old
         // timeline must not be reachable. (An unparsable file leaves the
@@ -267,12 +280,19 @@ void PlayerWorker::createProject(int request, const QString &anchorId, const QVa
     for (const auto &sequence : m_sequences) found|=!anchorId.isEmpty() && sequence.id==anchorId;
     if (!found) { fail(tr("The project changed. Reopen New Project.")); return; }
     if (const auto error=CreationNames::projectProblem(settings); !error.isEmpty()) { fail(error); return; }
+    ++m_projectGeneration;
+    m_imports.clear();
+    if (m_render) finishRender(false);
     resetTimeline(settings);
     emit projectCreateFinished(request,true,{});
 }
 void PlayerWorker::newTimeline() {
-    if (exportActive()) return;
+    if (exportActive()) {
+        emit timelineClearRefused(tr("Wait for the current export to finish."));
+        return;
+    }
     ++m_projectGeneration;
+    m_imports.clear();
     if (m_render) finishRender(false);
     resetTimeline(Timeline::defaultProjectSettings());
 }
@@ -283,6 +303,13 @@ void PlayerWorker::resetTimeline(const QVariantMap &settings) {
     dropTrackJob();
     m_sourceMode = false;
     m_preview.close(); m_previewPath.clear(); m_previewPos = 0;
+    clearMediaPreviewCache();
+    m_anglePool.start([bench = m_angleBench] {
+        bench->players.clear();
+        bench->refused.clear();
+        bench->activePath.clear();
+        if (bench->timeline) bench->timeline->clear();
+    });
     m_loop = false; m_loopIn = m_loopOut = m_sourceLoopIn = m_sourceLoopOut = -1;
     while (!m_stripJobs.isEmpty()) finishStripWork(0, QStringLiteral("cancelled"));
     m_undoStack.clear();

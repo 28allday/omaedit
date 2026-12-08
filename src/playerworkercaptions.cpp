@@ -17,14 +17,25 @@ void PlayerWorker::placeCaptions(const QVariantList &cues, const QVariantMap &st
     const auto captionTrack = [this, &captionLook](int n) {
         const QString wanted=n==1?QStringLiteral("Captions"):QStringLiteral("Captions %1").arg(n);
         int found=0;
+        QList<int> unlockedCaptions;
         for(const auto &v:m_timeline.tracks()){
             const auto t=v.toMap();const int index=t.value("index").toInt();
             if(m_timeline.trackLocked(index))continue;
-            const bool caption=t.value("mix").toMap().value("editKind")=="caption";
-            if((caption && ++found==n) || (!caption && t.value("name")==wanted && t.value("kind")!="audio")){
+            const auto mix=t.value("mix").toMap();
+            const bool caption=mix.value("editKind")=="caption";
+            if(caption){
+                unlockedCaptions.append(index);
+                const QString has=mix.value("language").toMap().value("code").toString();
+                if((has.isEmpty() || has==QStringLiteral("und")) && ++found==n){
+                    m_timeline.setTrackMix(index,"editKind","caption");return index;
+                }
+            } else if(t.value("name")==wanted && t.value("kind")!="audio"){
                 m_timeline.setTrackMix(index,"editKind","caption");return index;
             }
         }
+        // Only fall back to a language-tagged track when it is the sole
+        // unlocked caption track and no unlabelled track exists for slot 1.
+        if(n==1 && found==0 && unlockedCaptions.size()==1)return unlockedCaptions.first();
         if(!m_timeline.addTrack(false))return -1;
         const int track=m_timeline.trackCount()-1;m_timeline.setTrackName(track,wanted);
         m_timeline.setTrackMix(track,"editKind","caption");m_timeline.setTrackMix(track,"captionBurnIn",true);
@@ -71,8 +82,9 @@ void PlayerWorker::placeCaptions(const QVariantList &cues, const QVariantMap &st
         emit tracksChanged(m_timeline.tracks());
         return track;
     };
-    // (A language set on a track, or a track made for one, is undone with the captions.)
-    const QVariantList before = code.isEmpty() ? m_timeline.entries() : snapshotNow();
+    // Always snapshot track flags as well as clips so Undo removes a newly
+    // created or converted caption track cleanly.
+    const QVariantList before = snapshotNow();
     // Captions being replaced (split, joined) go first: flat connected
     // indices, highest first so the others keep theirs.
     QList<int> removing;

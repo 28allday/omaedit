@@ -18,6 +18,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSaveFile>
+#include <QSettings>
 #include <QStyleHints>
 #include <QTimer>
 #include <QUrl>
@@ -32,6 +33,7 @@
 #include "videoview.h"
 
 int main(int argc, char *argv[]) {
+    SuiteVideo::setLoaderLock(&engine::loaderMutex());
     SuiteVideo::enableDriverVideoQueues();
     if (const int probe = SuiteVideo::decodeProbeMain(argc, argv); probe >= 0) return probe;
     if (const int probe = SuiteQuick::interfaceProbeMain(argc, argv); probe >= 0) return probe;
@@ -40,6 +42,11 @@ int main(int argc, char *argv[]) {
     if (const int probe = render::cachecodec::probeMain(argc, argv); probe >= 0) return probe;
     if (const int probe = deliver::probeMain(argc, argv); probe >= 0) return probe;
     if (const int cli = agentCliMain(argc, argv); cli >= 0) return cli;
+    // Qt Multimedia is not used for video decode/encode; suppress its startup
+    // hardware device probing unless explicitly configured in the environment.
+    for (const char *types : {"QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "QT_FFMPEG_ENCODING_HW_DEVICE_TYPES"})
+        if (!qEnvironmentVariableIsSet(types))
+            qputenv(types, "");
     QGuiApplication app(argc, argv);
 
     // The identity trio. setDesktopFileName is what becomes the Wayland app_id,
@@ -60,10 +67,20 @@ int main(int argc, char *argv[]) {
     // nothing under the pointer that waits for it to come over.
     app.styleHints()->setUseHoverEffects(true);
     SuiteQuick::configureInterface();
-    // (The GPU that draws is the first one tried for decoding.)
+    // (The GPU that draws is the first one tried for decoding.) When software
+    // decoding is selected, defer Vulkan GPU discovery until first render use.
     {
-      const int drawing = render::engineGpu();
-      SuiteVideo::configureDecoding(drawing >= 0 ? QString::number(drawing) : QString());
+        const auto saved = SuiteVideo::normalizedDecodePreference(
+            QSettings().value(QStringLiteral("hardware/videoDecoder"), QStringLiteral("auto")).toString());
+        if (SuiteVideo::normalizedDecodePreference(qEnvironmentVariable("OMAEDIT_VIDEO_DECODER", saved)) ==
+            QLatin1String("software")) {
+            render::keepEngineChoice();
+            SuiteVideo::configureDecoding();
+            app.setProperty("omaedit.drawingDeviceLater", true);
+        } else {
+            const int drawing = render::engineGpu();
+            SuiteVideo::configureDecoding(drawing >= 0 ? QString::number(drawing) : QString());
+        }
     }
 
     // The process-wide instance — the same object QML reads as

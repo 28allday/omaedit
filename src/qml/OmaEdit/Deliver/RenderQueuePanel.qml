@@ -164,7 +164,7 @@ Rectangle {
                 enabled: root.pendingCount > 0 && !root.active
                 hoverEnabled: true
                 focusPolicy: Qt.TabFocus
-                implicitHeight: Theme.hControl + Theme.s1
+                implicitHeight: queueActions.inBar ? Theme.hControl - 2 : Theme.hControl + Theme.s1
                 implicitWidth: renderLabel.implicitWidth + Theme.s4 * 2 + Theme.szIcon
                 opacity: enabled ? 1 : Theme.disabledOpacity
                 anchors.verticalCenter: parent.verticalCenter
@@ -188,6 +188,12 @@ Rectangle {
                     }
                 }
                 onClicked: root.renderAllRequested()
+                Tooltip {
+                    text: root.active ? qsTr("Rendering is already in progress")
+                        : root.pendingCount > 0 ? qsTr("Start rendering all queued jobs")
+                        : qsTr("Add a job to the queue to render")
+                    visible: renderButton.hovered && !renderButton.down
+                }
             }
         }
     }

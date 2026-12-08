@@ -196,7 +196,7 @@ bool ProjectSafety::writeDocument(const QString &path, const QVariantMap &docume
 QString ProjectSafety::encodeLibraryPath(const QString &path) {
     // The version tag distinguishes new escaping from legacy literal %25 names.
     if (path.contains('%') || path.contains('\t') || path.contains('\n') || path.contains('\r') ||
-        path.startsWith("@omaedit-path-v2:"))
+        path.startsWith("@omaedit-path-v2:") || path.startsWith(QStringLiteral("::")))
         return QStringLiteral("@omaedit-path-v2:") + QString::fromLatin1(QUrl::toPercentEncoding(path));
     return path;
 }
@@ -418,12 +418,26 @@ QVariantMap ProjectSafety::resolveDocument(QVariantMap document, const QString &
     const auto nested = document.value("nestedDocuments").toMap();
     if (nested.isEmpty())
         return document;
-    const QString folder = StoragePreferences::cacheRoot() +
-                           "/recovered-nests/" +
+    const QString nestsRoot = StoragePreferences::cacheRoot() + QStringLiteral("/recovered-nests");
+    const QString folder = nestsRoot + QLatin1Char('/') +
                            digest(QJsonDocument::fromVariant(nested).toJson(QJsonDocument::Compact));
     if (!QDir().mkpath(folder)) {
         *error = "Cannot prepare nested sequences.";
         return {};
+    }
+    const QDateTime cutoff = QDateTime::currentDateTimeUtc().addDays(-7);
+    const QFileInfoList existing = QDir(nestsRoot).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time);
+    int kept = 0;
+    for (const QFileInfo &entry : existing) {
+        const QString abs = entry.absoluteFilePath();
+        if (abs == QFileInfo(folder).absoluteFilePath()) {
+            ++kept;
+            continue;
+        }
+        if (kept >= 16 || entry.lastModified().toUTC() < cutoff)
+            QDir(abs).removeRecursively();
+        else
+            ++kept;
     }
     QVariantMap paths;
     for (auto i = nested.begin(); i != nested.end(); ++i)

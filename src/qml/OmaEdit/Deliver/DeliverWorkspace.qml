@@ -233,9 +233,14 @@ Item {
                 : s.vcodec === "mpeg2" ? ["","422"] : [""]
             if (profiles.indexOf(s.vprofile || "") < 0) s.vprofile = s.vcodec === "prores" || s.vcodec === "dnxhr" ? "hq" : s.vcodec === "apv" ? "422-10" : ""
             if (["h264","hevc","av1"].indexOf(s.vcodec) < 0 && !(s.vcodec === "prores" && s.hw === "vulkan")) s.hw = "software"
+            if (s.hw === "vulkan" && s.vcodec !== "prores") s.hw = "software"
             if (["prores","ffv1","vp9","apv","png16","png8","tiff16","exr"].indexOf(s.vcodec) < 0) s.alpha = false
             if (s.vcodec === "mpeg2") s.bitDepth = 8
             if (s.container === "mov" && ["opus","flac","vorbis"].indexOf(s.acodec) >= 0) s.acodec = "aac"
+        }
+        if (key === "hw") {
+            if (["h264","hevc","av1"].indexOf(s.vcodec) < 0 && !(s.vcodec === "prores" && s.hw === "vulkan")) s.hw = "software"
+            if (s.hw === "vulkan" && s.vcodec !== "prores") s.hw = "software"
         }
         if (key === "container" || key === "acodec") {
             if (s.acodec === "opus" || (s.acodec === "mp3" || s.acodec === "vorbis") && s.arate > 48000) s.arate = 48000
@@ -251,17 +256,20 @@ Item {
         var chosen = copy(framingOf); delete chosen[presetId]; framingOf = chosen
         applyPreset(presetId)
     }
-    function jobSpec(rangeInFrame, rangeOutFrame) {
+    function buildJobSpec(rangeInFrame, rangeOutFrame, syncTone) {
         var s = copy(spec)
         s.rangeIn = rangeInFrame
         s.rangeOut = rangeOutFrame
         s.overwritePaths = validation.filter(function(r) { return !!r.overwritePath }).map(function(r) { return r.overwritePath })
-        s.toneMap = s.toneMap === "none" ? "" : s.toneMap || viewerToneMap()
+        s.toneMap = s.toneMap === "none" ? "" : s.toneMap || viewerToneMap(syncTone)
         return s
     }
+    function jobSpec(rangeInFrame, rangeOutFrame) {
+        return buildJobSpec(rangeInFrame, rangeOutFrame, true)
+    }
     // The tone map the Color page's viewer is grading through.
-    function viewerToneMap() {
-        colourSettings.sync()
+    function viewerToneMap(syncNow) {
+        if (syncNow) colourSettings.sync()
         try {
             var shown = JSON.parse(colourSettings.value("displayJson", "{}"))
             return shown.enabled !== false && (shown.view === "ACES 1.3" || shown.view === "ACES 2.0") ? shown.view : ""
@@ -279,12 +287,13 @@ Item {
         return { rangeIn: -1, rangeOut: -1 }
     }
     function warningTexts() { return warnings.map(function (w) { return w.text }) }
-    function requestedJobs() {
+    function buildRequestedJobs(syncTone) {
+        if (syncTone) colourSettings.sync()
         var requests = []
         if (rangeMode === "clips") {
             for (var i = 0; i < selectedSpans.length; ++i) {
                 var span = selectedSpans[i]
-                var s = jobSpec(Math.max(0, span.start - handles), Math.min(duration - 1, span.end + handles))
+                var s = buildJobSpec(Math.max(0, span.start - handles), Math.min(duration - 1, span.end + handles), false)
                 var name = outputName + "_clip" + String(i + 1).padStart(3, "0") + "_"
                          + (span.name !== undefined && span.name !== "" ? String(span.name).replace(/[\/\\:*?"<>|]/g, "-") : "clip")
                 if (nameTidier) name = nameTidier(name)
@@ -293,15 +302,19 @@ Item {
             return requests
         }
         var r = rangeFor(rangeMode)
-        return [{ name: outputName, path: outputPath, spec: jobSpec(r.rangeIn, r.rangeOut) }]
+        return [{ name: outputName, path: outputPath, spec: buildJobSpec(r.rangeIn, r.rangeOut, false) }]
+    }
+    function requestedJobs() {
+        return buildRequestedJobs(true)
     }
     function addToQueue() {
         // Recheck the exact destination/settings at activation, not an older
         // debounced result (which may carry stale overwrite permissions).
+        colourSettings.sync()
         refreshValidation()
         if (!canQueue) return
         var pname = presetName !== "" ? presetName + (modified ? qsTr(" (modified)") : "") : qsTr("Custom")
-        var requests = requestedJobs()
+        var requests = buildRequestedJobs(false)
         for (var i = 0; i < requests.length; ++i) {
             var request = requests[i]
             enqueueRequested(request.name, request.path, request.spec, pname, warningTexts())
@@ -311,7 +324,7 @@ Item {
     // The checks for what Add to Queue would add, and (with the checker) the
     // size it would come to from the same look at the timeline.
     function refreshValidation() {
-        var requests = requestedJobs(), checks = [], seen = new Set()
+        var requests = buildRequestedJobs(false), checks = [], seen = new Set()
         for (var i = 0; i < requests.length; ++i) {
             var request = requests[i]
             var result = []
@@ -332,7 +345,7 @@ Item {
         refreshValidation()
         if (!checker) {
             var r = rangeFor(rangeMode)
-            estimate = estimator ? estimator(jobSpec(r.rangeIn, r.rangeOut), outputPath) : {}
+            estimate = estimator ? estimator(jobSpec(r.rangeIn, r.rangeOut, false), outputPath) : {}
         }
         checksRun += 1
     }
@@ -381,6 +394,7 @@ Item {
         else if (presets.length > 0) applyPreset(presets[0].id)
         refresh()
     }
+    onVisibleChanged: if (visible) { colourSettings.sync(); refresh() }
     onRangeModeChanged: { checkRangeMode(); refresh() }
 
     // ── Layout ──────────────────────────────────────────────────────────────

@@ -1,4 +1,6 @@
 #include "sink.h"
+#include "engine.h"
+#include "renderrequest.h"
 #include "stagetimer.h"
 
 extern "C" {
@@ -20,14 +22,17 @@ extern "C" {
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QImageWriter>
 #include <QJsonDocument>
 #include <QProcess>
 #include <QScopeGuard>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <vector>
 
 namespace deliver {
@@ -132,6 +137,9 @@ struct Sink::State {
     std::unique_ptr<QProcess> encoder;
     QString stream;             // the raw stream it writes
     std::unique_ptr<QFile> held;  // the sound meanwhile: interleaved float
+    std::shared_ptr<RenderRequest> request;
+    QByteArray pipeStderr;
+    QByteArray pipeFrame;
 
     ~State() {
         sws_freeContext(scale);
@@ -141,9 +149,12 @@ struct Sink::State {
         av_frame_free(&uploaded);
         av_frame_free(&sound);
         av_packet_free(&packet);
-        avcodec_free_context(&video);
-        avcodec_free_context(&audio);
-        av_buffer_unref(&device);
+        {
+            std::scoped_lock lock(engine::loaderMutex());
+            avcodec_free_context(&video);
+            avcodec_free_context(&audio);
+            av_buffer_unref(&device);
+        }
         if (format) {
             if (opened && !(format->oformat->flags & AVFMT_NOFILE)) avio_closep(&format->pb);
             avformat_free_context(format);
@@ -154,6 +165,24 @@ struct Sink::State {
         }
         if (!stream.isEmpty()) QFile::remove(stream);
         if (held) held->remove();
+    }
+
+    bool cancelled() const { return RenderScope::cancelled() || (request && request->cancelled()); }
+    void drainPipeStderr() {
+        if (!encoder) return;
+        const QByteArray chunk = encoder->readAllStandardError();
+        if (chunk.isEmpty()) return;
+        pipeStderr += chunk;
+        if (pipeStderr.size() > 65536) pipeStderr = pipeStderr.right(65536);
+    }
+    void abortPipe() {
+        if (!encoder) return;
+        if (encoder->state() != QProcess::NotRunning) {
+            encoder->kill();
+            encoder->waitForFinished(3000);
+        }
+        drainPipeStderr();
+        encoder.reset();
     }
 
     bool openContainer(AVStream *copied, QString *error);
@@ -176,9 +205,15 @@ struct Sink::State {
         }
     }
     bool send(AVCodecContext *codec, AVStream *stream, AVFrame *frame, QString *error) {
-        const int sent = avcodec_send_frame(codec, frame);
-        if (sent < 0 && sent != AVERROR_EOF) { *error = QStringLiteral("Encoding failed: ") + averror(sent); return false; }
-        return drain(codec, stream, error);
+        for (;;) {
+            const int sent = avcodec_send_frame(codec, frame);
+            if (sent == AVERROR(EAGAIN)) {
+                if (!drain(codec, stream, error)) return false;
+                continue;
+            }
+            if (sent < 0 && sent != AVERROR_EOF) { *error = QStringLiteral("Encoding failed: ") + averror(sent); return false; }
+            return drain(codec, stream, error);
+        }
     }
     // Sound from the FIFO in the encoder's frame size (all of it at the end).
     bool encodeSound(bool final, QString *error) {
@@ -247,6 +282,9 @@ bool Sink::writeLinear(const WorkingFrame &frame, QString *error) {
 bool Sink::open(const QString &path, const ExportSpec::EncoderSettings &settings, int width, int height, int fpsNum, int fpsDen,
                 int pictureColourspace, QString *error) {
     auto &s = *d;
+    s.request = RenderScope::current();
+    s.pipeStderr.clear();
+    s.pipeFrame.clear();
     s.settings = settings;
     s.width = settings.width > 0 ? settings.width : width;
     s.height = settings.height > 0 ? settings.height : height;
@@ -289,11 +327,27 @@ bool Sink::open(const QString &path, const ExportSpec::EncoderSettings &settings
     args << QStringLiteral("-i") << QStringLiteral("/dev/stdin") << QStringLiteral("-w") << QString::number(s.width)
          << QStringLiteral("-h") << QString::number(s.height) << QStringLiteral("-o") << s.stream << QStringLiteral("-v")
          << QStringLiteral("0");
+    if (s.cancelled()) {
+        *error = QStringLiteral("Cancelled");
+        return false;
+    }
     s.encoder->start(settings.pipeEncoder.first(), args);
-    if (!s.encoder->waitForStarted(10000)) {
+    QElapsedTimer starting;
+    starting.start();
+    while (s.encoder->state() == QProcess::Starting && !s.encoder->waitForStarted(100)) {
+        if (s.cancelled()) {
+            s.abortPipe();
+            *error = QStringLiteral("Cancelled");
+            return false;
+        }
+        if (starting.elapsed() >= 10000) break;
+    }
+    if (s.encoder->state() == QProcess::Starting || (s.encoder->state() == QProcess::NotRunning && s.encoder->error() == QProcess::FailedToStart)) {
+        s.drainPipeStderr();
         *error = QStringLiteral("The %1 encoder would not start: %2").arg(settings.vcodec, s.encoder->errorString());
         return false;
     }
+    s.drainPipeStderr();
     return true;
 }
 
@@ -354,8 +408,11 @@ bool Sink::State::openContainer(AVStream *copied, QString *error) {
         if (!settings.hw.isEmpty()) {
             const AVHWDeviceType type = av_hwdevice_find_type_by_name(settings.hw.toUtf8().constData());
             const QByteArray node = settings.hwDevice.toUtf8();
-            const int made = type == AV_HWDEVICE_TYPE_NONE ? AVERROR(ENOSYS)
-                           : av_hwdevice_ctx_create(&device, type, node.isEmpty() ? nullptr : node.constData(), nullptr, 0);
+            const int made = [&] {
+                if (type == AV_HWDEVICE_TYPE_NONE) return AVERROR(ENOSYS);
+                std::scoped_lock lock(engine::loaderMutex());
+                return av_hwdevice_ctx_create(&device, type, node.isEmpty() ? nullptr : node.constData(), nullptr, 0);
+            }();
             if (made < 0) {
                 *error = QStringLiteral("The %1 device would not open: %2").arg(settings.hw, averror(made));
                 return false;
@@ -370,6 +427,7 @@ bool Sink::State::openContainer(AVStream *copied, QString *error) {
             }
             const int ready = pool ? av_hwframe_ctx_init(frames) : AVERROR(ENOMEM);
             if (ready < 0) {
+                std::scoped_lock lock(engine::loaderMutex());
                 av_buffer_unref(&frames);
                 *error = QStringLiteral("The %1 device cannot take %2 pictures: %3").arg(settings.hw, cpuFormat, averror(ready));
                 return false;
@@ -596,27 +654,72 @@ bool Sink::State::submitPicture(QString *error) {
     auto &s = *this;
     s.picture->pts = s.pictures++;
     if (s.encoder) {
-        // Raw planes, row by row, as the encoder reads them.
+        if (s.cancelled()) {
+            s.abortPipe();
+            *error = QStringLiteral("Cancelled");
+            return false;
+        }
+        s.drainPipeStderr();
+        // Pack all raw planes into one reusable contiguous frame buffer.
         const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(AVPixelFormat(s.picture->format));
         const int bytes = (desc->comp[0].depth + 7) / 8;
-        for (int plane = 0; plane < av_pix_fmt_count_planes(AVPixelFormat(s.picture->format)); ++plane) {
+        const int planeCount = av_pix_fmt_count_planes(AVPixelFormat(s.picture->format));
+        qsizetype totalBytes = 0;
+        for (int plane = 0; plane < planeCount; ++plane) {
             const bool chroma = plane == 1 || plane == 2;
             const int w = chroma ? AV_CEIL_RSHIFT(s.width, desc->log2_chroma_w) : s.width;
             const int h = chroma ? AV_CEIL_RSHIFT(s.height, desc->log2_chroma_h) : s.height;
+            totalBytes += qsizetype(w) * bytes * h;
+        }
+        if (s.pipeFrame.size() != totalBytes) s.pipeFrame.resize(totalBytes);
+        char *dst = s.pipeFrame.data();
+        for (int plane = 0; plane < planeCount; ++plane) {
+            const bool chroma = plane == 1 || plane == 2;
+            const int w = chroma ? AV_CEIL_RSHIFT(s.width, desc->log2_chroma_w) : s.width;
+            const int h = chroma ? AV_CEIL_RSHIFT(s.height, desc->log2_chroma_h) : s.height;
+            const size_t rowBytes = size_t(w) * size_t(bytes);
             for (int y = 0; y < h; ++y) {
-                const char *row = reinterpret_cast<const char *>(s.picture->data[plane] + qsizetype(y) * s.picture->linesize[plane]);
-                if (s.encoder->write(row, qint64(w) * bytes) != qint64(w) * bytes) {
-                    *error = QStringLiteral("The %1 encoder stopped taking pictures.").arg(s.settings.vcodec);
-                    return false;
-                }
+                std::memcpy(dst, s.picture->data[plane] + qsizetype(y) * s.picture->linesize[plane], rowBytes);
+                dst += rowBytes;
             }
         }
-        // Keep at most a few pictures in flight.
-        while (s.encoder->bytesToWrite() > qint64(s.width) * s.height * 16)
-            if (!s.encoder->waitForBytesWritten(30000)) {
-                *error = QStringLiteral("The %1 encoder stopped taking pictures: %2").arg(s.settings.vcodec, s.encoder->errorString());
+        if (s.encoder->write(s.pipeFrame) != s.pipeFrame.size()) {
+            s.drainPipeStderr();
+            const QString said = QString::fromUtf8(s.pipeStderr).trimmed();
+            *error = QStringLiteral("The %1 encoder stopped taking pictures").arg(s.settings.vcodec)
+                     + (said.isEmpty() ? QStringLiteral(".") : QStringLiteral(": ") + said);
+            return false;
+        }
+        // Keep at most 1–2 pictures in flight, draining stderr and honouring cancel.
+        const qint64 maxBuffered = std::max<qint64>(1, qint64(totalBytes));
+        QElapsedTimer stalled;
+        stalled.start();
+        while (s.encoder->bytesToWrite() > maxBuffered) {
+            s.drainPipeStderr();
+            if (s.cancelled()) {
+                s.abortPipe();
+                *error = QStringLiteral("Cancelled");
                 return false;
             }
+            if (s.encoder->state() == QProcess::NotRunning) {
+                s.drainPipeStderr();
+                const QString said = QString::fromUtf8(s.pipeStderr).trimmed();
+                *error = QStringLiteral("The %1 encoder stopped taking pictures").arg(s.settings.vcodec)
+                         + (said.isEmpty() ? QStringLiteral(".") : QStringLiteral(": ") + said);
+                return false;
+            }
+            const qint64 before = s.encoder->bytesToWrite();
+            if (s.encoder->waitForBytesWritten(100)) {
+                if (s.encoder->bytesToWrite() < before) stalled.restart();
+            } else if (s.encoder->error() != QProcess::Timedout || stalled.elapsed() >= 30000) {
+                s.drainPipeStderr();
+                const QString said = QString::fromUtf8(s.pipeStderr).trimmed();
+                *error = QStringLiteral("The %1 encoder stopped taking pictures: %2")
+                             .arg(s.settings.vcodec, said.isEmpty() ? s.encoder->errorString() : said);
+                return false;
+            }
+        }
+        s.drainPipeStderr();
         return true;
     }
     // A fixed quantiser is read from each picture.
@@ -677,15 +780,39 @@ bool Sink::State::writeSoundNow(const float *samples, int count, QString *error)
 bool Sink::State::finishPipe(QString *error) {
     // Every picture through the pipe first: this thread has no event loop to
     // flush it after the channel closes.
-    while (encoder->bytesToWrite() > 0)
-        if (!encoder->waitForBytesWritten(30000)) {
-            *error = QStringLiteral("The %1 encoder stopped taking pictures: %2").arg(settings.vcodec, encoder->errorString());
+    QElapsedTimer stalled;
+    stalled.start();
+    while (encoder->bytesToWrite() > 0) {
+        drainPipeStderr();
+        if (cancelled()) {
+            abortPipe();
+            *error = QStringLiteral("Cancelled");
             return false;
         }
+        if (encoder->state() == QProcess::NotRunning) break;
+        const qint64 before = encoder->bytesToWrite();
+        if (encoder->waitForBytesWritten(100)) {
+            if (encoder->bytesToWrite() < before) stalled.restart();
+        } else if (encoder->error() != QProcess::Timedout || stalled.elapsed() >= 30000) {
+            drainPipeStderr();
+            const QString said = QString::fromUtf8(pipeStderr).trimmed();
+            *error = QStringLiteral("The %1 encoder stopped taking pictures: %2")
+                         .arg(settings.vcodec, said.isEmpty() ? encoder->errorString() : said);
+            return false;
+        }
+    }
     encoder->closeWriteChannel();
-    const bool ended = encoder->waitForFinished(-1);
-    const QString said = QString::fromUtf8(encoder->readAllStandardError()).trimmed();
-    if (!ended || encoder->exitStatus() != QProcess::NormalExit || encoder->exitCode() != 0) {
+    while (encoder->state() != QProcess::NotRunning && !encoder->waitForFinished(100)) {
+        drainPipeStderr();
+        if (cancelled()) {
+            abortPipe();
+            *error = QStringLiteral("Cancelled");
+            return false;
+        }
+    }
+    drainPipeStderr();
+    const QString said = QString::fromUtf8(pipeStderr).trimmed();
+    if (encoder->state() != QProcess::NotRunning || encoder->exitStatus() != QProcess::NormalExit || encoder->exitCode() != 0) {
         *error = QStringLiteral("The %1 encoder failed").arg(settings.vcodec) + (said.isEmpty() ? QString() : QStringLiteral(": ") + said);
         return false;
     }
@@ -729,6 +856,7 @@ bool Sink::State::finishPipe(QString *error) {
     const auto release = qScopeGuard([&] { av_packet_free(&carried); });
     qint64 frame = 0;
     for (;;) {
+        if (cancelled()) { *error = QStringLiteral("Cancelled"); return false; }
         if (!soundUpTo(frame + 1)) return false;
         got = av_read_frame(input, carried);
         if (got == AVERROR_EOF) break;
@@ -749,6 +877,7 @@ bool Sink::State::finishPipe(QString *error) {
     if (held) {
         // Whatever is left (the range's last samples).
         for (;;) {
+            if (cancelled()) { *error = QStringLiteral("Cancelled"); return false; }
             chunk.resize(size_t(4096) * settings.channels);
             const qint64 read = held->read(reinterpret_cast<char *>(chunk.data()), qint64(chunk.size()) * qint64(sizeof(float)));
             if (read <= 0) break;

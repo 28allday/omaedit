@@ -5,6 +5,19 @@ QVariantList labelHistory(QVariantList state, const QString &label) {
     if (!state.isEmpty()) { auto last = state.last().toMap(); last["omavid:undoLabel"] = label; state.last() = last; }
     return state;
 }
+bool hasSharedGrade(const QVariantList &entries) {
+    for (const QVariant &v : entries) {
+        const QVariantMap e = v.toMap();
+        const auto it = e.constFind(ClipKey::grade);
+        if (it == e.constEnd())
+            continue;
+        const QVariantMap grade = it->toMap();
+        const auto sit = grade.constFind(QStringLiteral("sharing"));
+        if (sit != grade.constEnd() && !sit->toMap().value(QStringLiteral("id")).toString().isEmpty())
+            return true;
+    }
+    return false;
+}
 }
 
 QVariantMap PlayerWorker::markerSentinel() const {
@@ -51,6 +64,7 @@ QVariantList PlayerWorker::snapshotNow() {
 }
 
 void PlayerWorker::recordEdit(const QVariantList &before, bool settleAudio, const QString &action) {
+    m_editRolledBack = false;
     ++m_editRevision;
     if (m_timeline.takeRippleFailure()) {
         // The storyline moved but its connected clips could not follow. Half
@@ -60,9 +74,9 @@ void PlayerWorker::recordEdit(const QVariantList &before, bool settleAudio, cons
             snap.append(markerSentinel()); // still the pre-edit markers
         m_timeline.takeBrokenDissolves();
         restoreSnapshot(snap);
-        // Only for the rest of this edit: its caller's marker ripple follows.
+        // Only for the rest of this edit: its caller's marker ripple follows,
+        // and the next edit's recordEdit() resets the flag.
         m_editRolledBack = true;
-        QTimer::singleShot(0, this, [this] { m_editRolledBack = false; });
         emit editRefused(tr("The connected clips could not follow this edit, so nothing was changed."));
         return;
     }
@@ -73,8 +87,12 @@ void PlayerWorker::recordEdit(const QVariantList &before, bool settleAudio, cons
         m_timeline.settleLinkedAudio(before, m_pictureOnlyEdit);
     if (const int broken = m_timeline.takeBrokenDissolves(); broken > 0)
         emit editOperationFinished(tr("Removed %n dissolve(s) the edit cut through. Undo brings them back.", nullptr, broken));
-    const QVariantMap linkedBefore=inactiveColorSnapshots();
-    const bool shared=synchronizeColorLinks(before);
+    QVariantMap linkedBefore;
+    bool shared = false;
+    if (hasSharedGrade(before) || hasSharedGrade(m_timeline.entries())) {
+        linkedBefore = inactiveColorSnapshots();
+        shared = synchronizeColorLinks(before);
+    }
     QVariantList snap = before;
     // rippleMarkers runs AFTER recordEdit, so the current list is still
     // the pre-edit list; toggleMarker appends its own pre-toggle sentinel.

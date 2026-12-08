@@ -12,8 +12,10 @@ void PlayerWorker::addDissolve(int index, int length) {
     recordEdit(before, true, tr("Add dissolve"));
     // A dissolve consumes the NEXT clip's head in place — only content
     // downstream of the pair shifts (the round-23 boundary).
-    rippleMarkers(entryEnd(before, index + 1),
-                  m_timeline.primaryFrameCount() - primaryBefore);
+    {
+        const int delta = m_timeline.primaryFrameCount() - primaryBefore;
+        rippleMarkers(entryEnd(before, index + 1) + qMin(0, delta), delta);
+    }
     setSpeed(0.0);
     announceTimeline();
     m_position = qBound(0, m_position, qMax(0, m_timeline.frameCount() - 1));
@@ -573,7 +575,7 @@ void PlayerWorker::connectGenerator(const QString &resource, int position, int l
         m_position = 0;
     if (adjust) {
         int t = -1, c = -1;
-        if (m_timeline.connectedAddress(m_timeline.connectedCount() - 1, &t, &c))
+        if (m_timeline.lastConnectedAddress(&t, &c))
             m_timeline.setAdjustAt(t, c, true);
     }
     recordEdit(before, true, tr("Connect generator"));
@@ -587,6 +589,10 @@ void PlayerWorker::setGeneratorColor(int track, int index, const QString &color)
         return;
     if (exportActive())
         return;
+    if (m_timeline.trackLocked(track)) {
+        emit editRefused(tr("%1 is locked; nothing was changed.").arg(m_timeline.trackName(track)));
+        return;
+    }
     const QString resource = Timeline::generatorResource(QStringLiteral("solid"), color);
     const QVariantList before = m_timeline.entries();
     QVariantList clips = before;
@@ -770,8 +776,10 @@ void PlayerWorker::resizeDissolve(int index, int length) {
     if (!m_timeline.setMixLength(index, length))
         return;
     recordEdit(before, true, tr("Resize dissolve"));
-    rippleMarkers(entryEnd(before, index + 1),
-                  m_timeline.primaryFrameCount() - primaryBefore);
+    {
+        const int delta = m_timeline.primaryFrameCount() - primaryBefore;
+        rippleMarkers(entryEnd(before, index + 1) + qMin(0, delta), delta);
+    }
     setSpeed(0.0);
     announceTimeline();
     m_position = qBound(0, m_position, qMax(0, m_timeline.frameCount() - 1));
@@ -790,9 +798,10 @@ void PlayerWorker::setMixAlign(int track, int index, const QString &align) {
     recordEdit(before, true, tr("Align transition"));
     // Overlap ↔ handles changes the storyline's length: markers past the
     // pair ride, like every other length change.
-    if (track == 0)
-        rippleMarkers(entryEnd(before, index + 1),
-                      m_timeline.primaryFrameCount() - primaryBefore);
+    if (track == 0) {
+        const int delta = m_timeline.primaryFrameCount() - primaryBefore;
+        rippleMarkers(entryEnd(before, index + 1) + qMin(0, delta), delta);
+    }
     setSpeed(0.0);
     announceTimeline();
     refreshFrame();
@@ -814,9 +823,10 @@ void PlayerWorker::addTransition(int track, int index, int length, const QString
     }
     recordEdit(before, true, tr("Add transition"));
     // Only frames neither handle could give shorten the storyline.
-    if (track == 0)
-        rippleMarkers(entryEnd(before, index + 1),
-                      m_timeline.primaryFrameCount() - primaryBefore);
+    if (track == 0) {
+        const int delta = m_timeline.primaryFrameCount() - primaryBefore;
+        rippleMarkers(entryEnd(before, index + 1) + qMin(0, delta), delta);
+    }
     setSpeed(0.0);
     announceTimeline();
     m_position = qBound(0, m_position, qMax(0, m_timeline.frameCount() - 1));
@@ -833,9 +843,10 @@ void PlayerWorker::setTransitionSides(int track, int index, int before, int afte
     if (!m_timeline.setMixSidesOn(track, index, before, after))
         return;
     recordEdit(was, true, before < 1 && after < 1 ? tr("Remove transition") : tr("Resize transition"));
-    if (track == 0)
-        rippleMarkers(entryEnd(was, index + 1),
-                      m_timeline.primaryFrameCount() - primaryBefore);
+    if (track == 0) {
+        const int delta = m_timeline.primaryFrameCount() - primaryBefore;
+        rippleMarkers(entryEnd(was, index + 1) + qMin(0, delta), delta);
+    }
     setSpeed(0.0);
     announceTimeline();
     m_position = qBound(0, m_position, qMax(0, m_timeline.frameCount() - 1));

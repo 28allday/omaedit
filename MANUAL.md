@@ -1818,5 +1818,6 @@ Press `?` in the app for the complete list. The essentials:
 Projects are saved as `.omaedit` files: the edit as OmaEdit holds it (tracks,
 clips, grades, mix and media settings). Projects from earlier versions open
 when they carry that record; MLT documents from other tools do not open.
-Export renders H.264 + AAC, ProRes 422, or audio only.
+Export renders H.264, H.265/HEVC, VP9, AV1, ProRes, DNxHR, MPEG-2, FFV1, APV,
+image sequences, and audio or stems.
 

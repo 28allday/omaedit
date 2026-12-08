@@ -35,6 +35,7 @@ public:
     bool monitoring() const { return m_monitoring; }
     void setMonitoring(bool on);
     void setMonitorOptions(bool muted, bool dim, bool mono, const QString &output);
+    void setMonitorVolume(double volume);
     void setMonitorMapping(const QString &mode) { m_monitorMapping = mode; }
     // Preferences ▸ Audio ▸ Input channels: "both", "left", "right" — what a
     // stereo input contributes to the recorded (stereo) file.
@@ -77,8 +78,10 @@ private:
     QAudioSink *m_monitorSink = nullptr;
     QIODevice *m_monitorDevice = nullptr;
     bool m_monitorMuted=false, m_monitorDim=false, m_monitorMono=false;
+    double m_monitorVolume = 1.0;
     QString m_monitorMapping = QStringLiteral("stereo"), m_inputChannel = QStringLiteral("both");
     QString m_monitorOutput;
+    double effectiveMonitorVolume() const { return m_monitorMuted ? 0.0 : m_monitorVolume * (m_monitorDim ? 0.1 : 1.0); }
     void openMonitor();
     void closeMonitor();
     QIODevice *m_device = nullptr;

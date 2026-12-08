@@ -152,7 +152,7 @@ QVariantList Timeline::mixEffectCatalogue() {
               {{QStringLiteral("threshold"), -40.0}, {QStringLiteral("ratio"), 2.0},
                {QStringLiteral("attack"), 20.0},     {QStringLiteral("release"), 250.0},
                {QStringLiteral("range"), -60.0},     {QStringLiteral("knee"), 6.0}}),
-        entry(QStringLiteral("limiter"), QStringLiteral("Limiter"), true,
+        entry(QStringLiteral("limiter"), QStringLiteral("Limiter"), false,
               {{QStringLiteral("ceiling"), -1.0}, {QStringLiteral("attack"), 5.0},
                {QStringLiteral("release"), 50.0}}),
         entry(QStringLiteral("deesser"), QStringLiteral("De-Esser"), true,
@@ -399,20 +399,66 @@ bool Timeline::writeEncoded(const QString &path, const ExportSpec::EncoderSettin
         mixer.configure({soundEntries(), flags, m_master, m_mediaSources, m_profile->frame_rate_num(), m_profile->frame_rate_den()});
         if (!mixer.unsupported().isEmpty()) { *error = mixer.unsupported(); *renderFailed = true; return false; }
     }
-    // Levelled sound: the mixer runs the limiter's look-ahead ahead of the
-    // pictures, so what comes out of it lines up with each frame exactly.
+    // What went wrong making a frame: the request's own report first.
+    const auto renderProblem = [&] {
+        if (request->cancelled()) *error = QStringLiteral("Cancelled");
+        else if (!request->error().isEmpty()) *error = request->error();
+        else if (error->isEmpty()) *error = QStringLiteral("A frame could not be rendered.");
+        *renderFailed = true;
+        return false;
+    };
+    // Levelled sound: render whole timeline frames into a look-ahead FIFO (so
+    // the mixer never splits across frame boundaries or reads past `last`),
+    // feeding the limiter's look-ahead ahead of the pictures so what comes out
+    // lines up with each frame and matches measureSound() sample-for-sample.
     const bool levelling = settings.audio && std::isfinite(settings.loudnessGain);
     sound::TruePeakLimiter limiter;
     LoudnessMeter delivered;
-    sound::Samples ahead;
+    sound::Samples ahead, rawQueue, limitIn;
+    size_t rawHead = 0;
+    int mixFrame = first;
+    const auto pullLevelled = [&](int count, sound::Samples &dst) {
+        const size_t ch = size_t(settings.channels);
+        const size_t need = size_t(count) * ch;
+        while (rawQueue.size() - rawHead < need && mixFrame <= last) {
+            const qint64 fa = sound::Mixer::frameStart(mixFrame, fps, settings.arate);
+            const qint64 fb = sound::Mixer::frameStart(mixFrame + 1, fps, settings.arate);
+            if (!mixer.render(fa, int(fb - fa), settings.arate, settings.channels, ahead, error)
+                || request->cancelled() || !request->error().isEmpty())
+                return false;
+            if (rawHead >= rawQueue.size()) {
+                rawQueue.clear();
+                rawHead = 0;
+            } else if (rawHead > 65536) {
+                rawQueue.erase(rawQueue.begin(), rawQueue.begin() + std::ptrdiff_t(rawHead));
+                rawHead = 0;
+            }
+            rawQueue.insert(rawQueue.end(), ahead.begin(), ahead.end());
+            ++mixFrame;
+        }
+        dst.resize(need);
+        const size_t avail = std::min(need, rawQueue.size() - rawHead);
+        if (avail > 0) {
+            std::copy_n(rawQueue.data() + rawHead, avail, dst.data());
+            rawHead += avail;
+            if (rawHead >= rawQueue.size()) {
+                rawQueue.clear();
+                rawHead = 0;
+            }
+        }
+        if (avail < need)
+            std::fill(dst.begin() + std::ptrdiff_t(avail), dst.end(), 0.0f);
+        return true;
+    };
     m_deliveredSound.clear();
     if (levelling) {
         limiter.reset(settings.arate, settings.channels, settings.loudnessGain, settings.truePeakCeiling);
         delivered.reset(settings.arate, settings.channels);
-        const qint64 a = sound::Mixer::frameStart(first, fps, settings.arate);
-        if (!mixer.render(a, limiter.latency(), settings.arate, settings.channels, ahead, error)) { *renderFailed = true; return false; }
-        sound::Samples primed(ahead.size());
-        limiter.process(ahead.data(), limiter.latency(), primed.data());
+        if (limiter.latency() > 0) {
+            if (!pullLevelled(limiter.latency(), limitIn)) return renderProblem();
+            sound::Samples primed(limitIn.size());
+            limiter.process(limitIn.data(), limiter.latency(), primed.data());
+        }
     }
     deliver::Sink sink;
     const int colourspace = m_deliverySpace.startsWith(QLatin1String("rec2020/")) ? 2020 : m_deliverySpace.startsWith(QLatin1String("rec601/")) ? 601 : 709;
@@ -433,14 +479,6 @@ bool Timeline::writeEncoded(const QString &path, const ExportSpec::EncoderSettin
         colour.space = planes->colourspace == 601 ? engine::ColourSpace::Bt601
                        : planes->colourspace == 2020 ? engine::ColourSpace::Bt2100Pq : engine::ColourSpace::Bt709;
     }
-    // What went wrong making a frame: the request's own report first.
-    const auto renderProblem = [&] {
-        if (request->cancelled()) *error = QStringLiteral("Cancelled");
-        else if (!request->error().isEmpty()) *error = request->error();
-        else if (error->isEmpty()) *error = QStringLiteral("A frame could not be rendered.");
-        *renderFailed = true;
-        return false;
-    };
     // The encoder takes one frame while the next is made: each frame's
     // pictures and sound go to it together, in order, on a thread of its own.
     struct Made {
@@ -482,11 +520,10 @@ bool Timeline::writeEncoded(const QString &path, const ExportSpec::EncoderSettin
             const qint64 a = sound::Mixer::frameStart(frame, fps, settings.arate), b = sound::Mixer::frameStart(frame + 1, fps, settings.arate);
             StageTimer::Scope timed("sound");
             if (levelling) {
-                if (!mixer.render(a + limiter.latency(), int(b - a), settings.arate, settings.channels, ahead, error)
-                    || request->cancelled() || !request->error().isEmpty())
+                if (!pullLevelled(int(b - a), limitIn))
                     return renderProblem();
-                m.sound.resize(ahead.size());
-                limiter.process(ahead.data(), int(b - a), m.sound.data());
+                m.sound.resize(limitIn.size());
+                limiter.process(limitIn.data(), int(b - a), m.sound.data());
                 delivered.push(m.sound.data(), int(b - a));
             } else if (!mixer.render(a, int(b - a), settings.arate, settings.channels, m.sound, error) || request->cancelled() || !request->error().isEmpty())
                 return renderProblem();

@@ -330,15 +330,18 @@ void PlayerWorker::trimClipOn(int track, int index, int in, int out) {
         return;
     const QVariantList before = m_timeline.entries();
     const int primaryBefore = m_timeline.primaryFrameCount();
-    if (!m_timeline.trimOn(track, index, in, out, 0, true)) {
+    const QVariantMap entry = m_timeline.entryMapOn(track, index);
+    const int clipStart = entry.value(ClipKey::start).toInt();
+    const int oldEnd = clipStart + entry.value(ClipKey::frames).toInt();
+    if (!m_timeline.trimOn(track, index, in, out, clipStart, true)) {
         if (m_timeline.trackLocked(track))
             emit editRefused(tr("%1 is locked; nothing was trimmed.").arg(m_timeline.trackName(track)));
         return;
     }
     recordEdit(before, true, tr("Trim clip"));
     // V1 may have ridden the lane's ripple — markers follow the storyline.
-    rippleMarkers(m_timeline.primaryFrameCount(),
-                  m_timeline.primaryFrameCount() - primaryBefore);
+    const int delta = m_timeline.primaryFrameCount() - primaryBefore;
+    rippleMarkers(oldEnd + qMin(0, delta), delta);
     setSpeed(0.0);
     announceTimeline();
     refreshFrame();
@@ -394,8 +397,10 @@ void PlayerWorker::trimToFrame(int track, int index, int frame, bool end, bool r
         return;
     }
     recordEdit(before, true, end ? tr("Trim End to Playhead") : tr("Trim Start to Playhead"));
-    if (ripple)
-        rippleMarkers(start + entry.value(ClipKey::frames).toInt(), m_timeline.primaryFrameCount() - primaryBefore);
+    if (ripple) {
+        const int delta = m_timeline.primaryFrameCount() - primaryBefore;
+        rippleMarkers(start + entry.value(ClipKey::frames).toInt() + qMin(0, delta), delta);
+    }
     setSpeed(0.0);
     announceTimeline();
     m_position = qBound(0, m_position, qMax(0, m_timeline.frameCount() - 1));
@@ -483,7 +488,7 @@ void PlayerWorker::connectClip(const QString &path, int position, int in, int ou
     }
     {
         int t = -1, c = -1;
-        if (m_timeline.connectedAddress(m_timeline.connectedCount() - 1, &t, &c))
+        if (m_timeline.lastConnectedAddress(&t, &c))
             applyPendingTagAt(t, c);
         m_pendingTag.clear();
     }
@@ -524,11 +529,16 @@ void PlayerWorker::trimConnectedClip(int index, int in, int out, int newStart,
     if (exportActive())
         return;
     const QVariantList before = m_timeline.entries();
+    const int primaryBefore = m_timeline.primaryFrameCount();
+    int oldEnd = 0;
     bool ok = false;
     if (ripple) {
         int track = -1, clip = -1;
-        ok = m_timeline.connectedAddress(index, &track, &clip)
-             && m_timeline.trimOn(track, clip, in, out, newStart, true);
+        if (m_timeline.connectedAddress(index, &track, &clip)) {
+            const QVariantMap entry = m_timeline.entryMapOn(track, clip);
+            oldEnd = entry.value(ClipKey::start).toInt() + entry.value(ClipKey::frames).toInt();
+            ok = m_timeline.trimOn(track, clip, in, out, newStart, true);
+        }
     } else {
         ok = m_timeline.trimConnected(index, in, out, newStart);
     }
@@ -540,6 +550,11 @@ void PlayerWorker::trimConnectedClip(int index, int in, int out, int newStart,
         return;
     }
     recordEdit(before, true, tr("Trim connected clip"));
+    if (ripple) {
+        const int primaryDelta = m_timeline.primaryFrameCount() - primaryBefore;
+        if (primaryDelta != 0)
+            rippleMarkers(oldEnd + qMin(0, primaryDelta), primaryDelta);
+    }
     setSpeed(0.0);
     announceTimeline();
     refreshFrame();
@@ -676,9 +691,10 @@ void PlayerWorker::trimClip(int index, int in, int out, bool ripple) {
     recordEdit(before, true, tr("Trim clip"));
     // A ripple trim moves the clip's END (starts are derived), so the
     // ripple begins at the old end; a normal trim moves nothing else.
-    if (ripple)
-        rippleMarkers(entryEnd(before, index),
-                      m_timeline.primaryFrameCount() - primaryBefore);
+    if (ripple) {
+        const int delta = m_timeline.primaryFrameCount() - primaryBefore;
+        rippleMarkers(entryEnd(before, index) + qMin(0, delta), delta);
+    }
     setSpeed(0.0);
     announceTimeline();
     m_position = qBound(0, m_position, qMax(0, m_timeline.frameCount() - 1));
@@ -902,8 +918,10 @@ void PlayerWorker::nudgeClip(int track, int index, int delta) {
         return;
     }
     recordEdit(before, true, tr("Nudge clip"));
-    if (track == 0)
-        rippleMarkers(start, m_timeline.primaryFrameCount() - primaryBefore);
+    if (track == 0) {
+        const int primaryDelta = m_timeline.primaryFrameCount() - primaryBefore;
+        rippleMarkers(start + qMin(0, primaryDelta), primaryDelta);
+    }
     setSpeed(0.0);
     announceTimeline();
     refreshFrame();
@@ -955,6 +973,7 @@ void PlayerWorker::removeClips(const QVariantList &addrs, bool ripple) {
     QList<QPair<int, int>> closed;
     if (!m_timeline.removeSet(sortedAddresses(addrs), ripple, &closed, &keptGap))
         return;
+    m_editRolledBack = false;
     for (const auto &c : std::as_const(closed))
         rippleMarkers(c.first, c.second);
     recordEdit(before, true, tr("Remove clips"));
@@ -992,7 +1011,9 @@ void PlayerWorker::nudgeClips(const QVariantList &addrs, int delta) {
         }();
         if (m_timeline.nudgeAt(0, firstPrimary, delta)) {
             any = true;
-            rippleMarkers(start, m_timeline.primaryFrameCount() - primaryBefore);
+            m_editRolledBack = false;
+            const int primaryDelta = m_timeline.primaryFrameCount() - primaryBefore;
+            rippleMarkers(start + qMin(0, primaryDelta), primaryDelta);
         }
     } else {
         // Lane clips: walk in the direction of travel so a clip never

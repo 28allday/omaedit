@@ -265,10 +265,10 @@ Item {
         commandId: "edit.fade-in"
         text: qsTr("Toggle Fade In")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Ctrl+["]
-        available: win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && (win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0)
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: {
             if (win.selectedConnectedIndex >= 0)
                 backend.toggleConnectedFade(win.selectedConnectedIndex, false);
@@ -281,10 +281,10 @@ Item {
         commandId: "edit.fade-out"
         text: qsTr("Toggle Fade Out")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Ctrl+]"]
-        available: win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && (win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0)
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: {
             if (win.selectedConnectedIndex >= 0)
                 backend.toggleConnectedFade(win.selectedConnectedIndex, true);
@@ -352,10 +352,10 @@ Item {
         commandId: "edit.detach-audio"
         text: qsTr("Detach Audio")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Alt+Shift+S"]
-        available: win.selectedTimelineIndex >= 0 && win.selectedTimelineIndex < backend.timeline.length && !backend.timeline[win.selectedTimelineIndex].gap && !backend.timeline[win.selectedTimelineIndex].videoOnly && backend.timeline[win.selectedTimelineIndex].silent !== true
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && win.selectedTimelineIndex >= 0 && win.selectedTimelineIndex < backend.timeline.length && !backend.timeline[win.selectedTimelineIndex].gap && !backend.timeline[win.selectedTimelineIndex].videoOnly && backend.timeline[win.selectedTimelineIndex].silent !== true
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: {
             if (win.selectedTimelineIndex >= 0)
                 backend.detachAudio(win.selectedTimelineIndex);
@@ -373,7 +373,7 @@ Item {
         shortcutEnabled: win.keysFree
         onTriggered: {
             const floating = win.activeLayout ? win.activeLayout.panels.find(function(p) {
-                return p.window.active && p.window.visible;
+                return !!p.window && p.window.active && p.window.visible;
             }) : null;
             if (floating) {
                 if (floating.fullscreen)
@@ -384,6 +384,10 @@ Item {
                 win.activeLayout.maximized = "";
             else if (win.applicationFullscreen)
                 win.toggleApplicationFullscreen();
+            else if (win.keyPick !== null)
+                win.keyPick = null;
+            else if (win.maskEditUid !== "")
+                win.maskEditUid = "";
             else if (win.videoAnimIndex >= 0)
                 win.videoAnimIndex = -1;
             else if (win.precisionBoundary >= 0)
@@ -397,10 +401,10 @@ Item {
         commandId: "edit.animation"
         text: qsTr("Toggle Video Animation")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Ctrl+Shift+V"]
-        available: true
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit"
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: {
             if (win.videoAnimIndex >= 0)
                 win.videoAnimIndex = -1;
@@ -630,10 +634,10 @@ Item {
         commandId: "edit.extend"
         text: qsTr("Extend Edit to Playhead")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Shift+X"]
-        available: win.trimming.canTrimToPlayhead()
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && win.trimming.canTrimToPlayhead()
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: win.trimming.extendEditToPlayhead()
     }
 
@@ -762,10 +766,10 @@ Item {
         commandId: "edit.replace"
         text: qsTr("Replace with Source Clip")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Shift+R"]
-        available: win.selectedLibraryIndex >= 0 && (win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0)
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && win.selectedLibraryIndex >= 0 && (win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0)
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: win.matching.replaceSelected()
     }
 
@@ -773,9 +777,9 @@ Item {
         commandId: "edit.replace-from-end"
         text: qsTr("Replace with Source Clip from Its End")
         category: qsTr("Edit")
-        scope: "Global"
-        available: win.selectedLibraryIndex >= 0 && (win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0)
-        shortcutEnabled: win.keysFree
+        scope: "Edit"
+        available: win.workspace === "Edit" && win.selectedLibraryIndex >= 0 && (win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0)
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: win.matching.replaceSelected(true)
     }
 
@@ -838,10 +842,10 @@ Item {
         commandId: "edit.compound"
         text: qsTr("New Nested Clip")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Alt+G"]
-        available: !backend.viewingSource && backend.hasVideo && (win.hasTimelineRange || win.selectionCount > 0)
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && !backend.viewingSource && backend.hasVideo && (win.hasTimelineRange || win.selectionCount > 0)
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: win.clipCommands.compoundSelection()
     }
 
@@ -849,10 +853,10 @@ Item {
         commandId: "edit.break-apart"
         text: qsTr("Ungroup Clip")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Alt+Shift+G"]
-        available: win.selectedTimelineIndex >= 0 && win.selectedTimelineIndex < backend.timeline.length && backend.timeline[win.selectedTimelineIndex].compound === true
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && win.selectedTimelineIndex >= 0 && win.selectedTimelineIndex < backend.timeline.length && backend.timeline[win.selectedTimelineIndex].compound === true
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: win.clipCommands.breakApartSelection()
     }
 
@@ -926,10 +930,10 @@ Item {
         commandId: "edit.title"
         text: qsTr("Add Title\u2026")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Alt+T"]
-        available: backend.hasVideo
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && backend.hasVideo
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: {
             if (backend.hasVideo)
                 titleDialog.openFor(-1, "", "centre", "medium", "", "");
@@ -941,10 +945,10 @@ Item {
         commandId: "edit.lower-third"
         text: qsTr("Add Lower Third\u2026")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Alt+Shift+T"]
-        available: backend.hasVideo
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && backend.hasVideo
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: {
             if (backend.hasVideo)
                 titleDialog.openFor(-1, "", "lower", "medium", "", "");
@@ -971,10 +975,10 @@ Item {
         commandId: "edit.dissolve"
         text: qsTr("Toggle Cross Dissolve")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Ctrl+T"]
-        available: win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && (win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0)
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: {
             if (win.selectedConnectedIndex >= 0) {
                 // a track clip: into its next
@@ -1007,10 +1011,10 @@ Item {
         commandId: "edit.blade"
         text: qsTr("Blade at Playhead")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Ctrl+B"]
-        available: backend.hasVideo
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && backend.hasVideo
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: backend.bladeAtPlayhead()
     }
 
@@ -1018,10 +1022,10 @@ Item {
         commandId: "edit.blade-all"
         text: qsTr("Blade All at Playhead")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Ctrl+Shift+B"]
-        available: backend.hasVideo && !backend.viewingSource && !backend.exporting
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && backend.hasVideo && !backend.viewingSource && !backend.exporting
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: backend.bladeAllAtPlayhead()
     }
     // Tools (single-letter keys): A select, T trim, B blade, Y slip, H hand,
@@ -1117,17 +1121,17 @@ Item {
         defaultShortcuts: ["U"]
         available: true
         shortcutEnabled: win.keysFree
-        onTriggered: win.setTool("slide")
+        onTriggered: win.setTool(win.tool === "slide" ? "select" : "slide")
     }
 
     Ui.Command {
         commandId: "edit.join"
         text: qsTr("Join Clips")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Ctrl+J"]
-        available: win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && (win.selectedTimelineIndex >= 0 || win.selectedConnectedIndex >= 0)
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: win.trimming.joinSelected()
     }
 
@@ -1190,10 +1194,10 @@ Item {
         commandId: "edit.gap"
         text: qsTr("Insert Gap")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Alt+W"]
-        available: backend.hasVideo
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && backend.hasVideo
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: backend.insertGapAtPlayhead()
     }
 
@@ -1256,10 +1260,10 @@ Item {
         commandId: "edit.nudge-edge-left"
         text: qsTr("Nudge Edge Left")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: [","]
-        available: true
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit"
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: win.trimming.nudgeEdge(-1)
     }
 
@@ -1267,10 +1271,10 @@ Item {
         commandId: "edit.nudge-edge-right"
         text: qsTr("Nudge Edge Right")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["."]
-        available: true
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit"
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: win.trimming.nudgeEdge(1)
     }
 
@@ -1303,7 +1307,7 @@ Item {
         scope: "Global"
         defaultShortcuts: ["Left"]
         available: backend.hasVideo
-        shortcutEnabled: win.keysFree && win.workspace === "Edit"
+        shortcutEnabled: win.keysFree && win.workspace !== "Media"
         onTriggered: win.layoutTransport("step", -1)
     }
 
@@ -1314,7 +1318,7 @@ Item {
         scope: "Global"
         defaultShortcuts: ["Right"]
         available: backend.hasVideo
-        shortcutEnabled: win.keysFree && win.workspace === "Edit"
+        shortcutEnabled: win.keysFree && win.workspace !== "Media"
         onTriggered: win.layoutTransport("step", 1)
     }
 
@@ -1542,10 +1546,10 @@ Item {
         commandId: "edit.freeze"
         text: qsTr("Freeze Frame")
         category: qsTr("Edit")
-        scope: "Global"
+        scope: "Edit"
         defaultShortcuts: ["Alt+F"]
-        available: backend.hasVideo
-        shortcutEnabled: win.keysFree && backend.hasVideo
+        available: win.workspace === "Edit" && backend.hasVideo
+        shortcutEnabled: win.keysFree && win.workspace === "Edit" && backend.hasVideo
         onTriggered: backend.freezeFrame()
     }
     // Multicam: the viewer, and 1–9 to cut / Shift+1–9 to switch angles
@@ -1969,8 +1973,8 @@ Item {
         category: qsTr("Modify")
         scope: "Edit"
         defaultShortcuts: ["Shift+H"]
-        available: win.retiming.canRetimeSelection()
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && win.retiming.canRetimeSelection()
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: win.retiming.quickRetime("hold", 1)
     }
     Ui.Command {
@@ -1979,8 +1983,8 @@ Item {
         category: qsTr("Modify")
         scope: "Edit"
         defaultShortcuts: ["Shift+B"]
-        available: win.retiming.canRetimeSelection()
-        shortcutEnabled: win.keysFree
+        available: win.workspace === "Edit" && win.retiming.canRetimeSelection()
+        shortcutEnabled: win.keysFree && win.workspace === "Edit"
         onTriggered: win.retiming.quickRetime("blade", 1)
     }
     Ui.Command {
@@ -2756,8 +2760,8 @@ Item {
         category: qsTr("Mark")
         scope: "Edit"
         defaultShortcuts: ["Alt+Shift+M"]
-        available: backend.hasVideo
-        shortcutEnabled: win.keysFree && (backend.hasVideo)
+        available: win.workspace === "Edit" && backend.hasVideo
+        shortcutEnabled: win.keysFree && win.workspace === "Edit" && backend.hasVideo
         onTriggered: { backend.viewTimeline(); backend.toggleMarker() }
     }
 
@@ -2767,8 +2771,8 @@ Item {
         category: qsTr("Mark")
         scope: "Edit"
         defaultShortcuts: ["Alt+M"]
-        available: backend.hasVideo
-        shortcutEnabled: win.keysFree && (backend.hasVideo)
+        available: win.workspace === "Edit" && backend.hasVideo
+        shortcutEnabled: win.keysFree && win.workspace === "Edit" && backend.hasVideo
         onTriggered: win.clipMarkers.addAndModify()
     }
 
@@ -2800,8 +2804,8 @@ Item {
         category: qsTr("Mark")
         scope: "Edit"
         defaultShortcuts: ["Ctrl+M"]
-        available: backend.hasVideo
-        shortcutEnabled: win.keysFree && (backend.hasVideo)
+        available: win.workspace === "Edit" && backend.hasVideo
+        shortcutEnabled: win.keysFree && win.workspace === "Edit" && backend.hasVideo
         onTriggered: win.clipMarkers.deleteHere()
     }
 

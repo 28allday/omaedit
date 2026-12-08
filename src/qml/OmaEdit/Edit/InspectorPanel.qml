@@ -142,7 +142,7 @@ Rectangle {
         case "audioMap": audioMapSelected(""); break
         case "normalize": normalizeToggled(false); break
         case "opacity": animationEdited({opacity: 1, opacityKf: []}); break
-        case "level": volumeEdited(0); panEdited(0); break
+        case "level": if (keyCount("volumeKf") > 0) volumeKeyframesCleared(); volumeEdited(0); panEdited(0); break
         case "eq": eqSelected(""); break
         case "speed": speedSelected(1); break
         }
@@ -303,6 +303,9 @@ Rectangle {
     signal fadeInToggled()
     signal fadeOutToggled()
     signal fadeLengthsEdited(int fadeIn, int fadeOut)
+    signal audioFadeCurveSelected(string curve)
+    readonly property var audioFadeCurves: ["log", "linear", "equalPower", "smooth"]
+    readonly property string audioFadeCurve: hasSelection && shownClip.audioCurve ? shownClip.audioCurve : "log"
     signal dissolveToggled()
     signal dissolveLengthEdited(int frames)
     signal dissolveAlignSelected(string align)
@@ -781,8 +784,14 @@ Rectangle {
                                 tip: qsTr("Any colour for every caption's letters, as #rrggbb; Enter sets it. One undo step.")
                                 validator: RegularExpressionValidator { regularExpression: /#[0-9A-Fa-f]{6}/ }
                                 text: root.captionColourShown
-                                onEditingFinished: if (acceptableInput && text.toLowerCase() !== root.captionColourShown)
-                                                       root.captionStyleChosen({ color: text.toLowerCase() })
+                                onEditingFinished: {
+                                    if (acceptableInput && text.toLowerCase() !== root.captionColourShown)
+                                        root.captionStyleChosen({ color: text.toLowerCase() })
+                                    else if (!acceptableInput)
+                                        text = Qt.binding(function () { return root.captionColourShown })
+                                }
+                                onActiveFocusChanged: if (!activeFocus && !acceptableInput) text = Qt.binding(function () { return root.captionColourShown })
+                                Keys.onEscapePressed: { text = Qt.binding(function () { return root.captionColourShown }); focus = false }
                             }
                         }
                     }
@@ -885,9 +894,24 @@ Rectangle {
                     // The words last sent, so Enter and the focus leaving
                     // after it make one edit, not two.
                     property string sent: ""
+                    Connections {
+                        target: line
+                        function onTextChanged() {
+                            lineWords.sent = ""
+                            if (!lineWords.activeFocus) lineWords.text = Qt.binding(function () { return line.text })
+                        }
+                        function onKeyChanged() {
+                            lineWords.sent = ""
+                            lineWords.text = Qt.binding(function () { return line.text })
+                        }
+                    }
                     function keep() {
                         const words = line.caption ? text.trim() : text.replace(/\s+/g, " ").trim()
-                        if (words === "" || words === line.text || words === sent) return
+                        if (words === "") {
+                            text = Qt.binding(function () { return line.text })
+                            return
+                        }
+                        if (words === line.text || words === sent) return
                         sent = words
                         if (line.caption) root.captionTextEdited(line.key, words)
                         else root.transcriptLineEdited(line.key, words)
@@ -901,7 +925,11 @@ Rectangle {
                     }
                     Keys.onReturnPressed: function (event) { enter(event) }
                     Keys.onEnterPressed: function (event) { enter(event) }
-                    Keys.onEscapePressed: { text = line.text; lineWords.focus = false }
+                    Keys.onEscapePressed: {
+                        sent = ""
+                        text = Qt.binding(function () { return line.text })
+                        lineWords.focus = false
+                    }
                     onActiveFocusChanged: if (!activeFocus) keep()
                     Tooltip {
                         text: line.caption ? qsTr("This caption's words: Enter keeps them (one undo step), Shift+Enter starts a new line")
@@ -959,7 +987,7 @@ Rectangle {
         Text {
             anchors.left: kindIcon.right
             anchors.leftMargin: Theme.s2
-            anchors.right: tempoLabel.visible ? tempoLabel.left : durationText.left
+            anchors.right: disabledBadge.visible ? disabledBadge.left : tempoLabel.visible ? tempoLabel.left : durationText.left
             anchors.rightMargin: Theme.s2
             anchors.verticalCenter: parent.verticalCenter
             text: root.hasSelection ? root.shownClip.name : ""
@@ -967,7 +995,30 @@ Rectangle {
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fsLabel
             font.weight: Theme.wHeading
-            color: Theme.textPrimary
+            color: root.flag("disabled") ? Theme.textMuted : Theme.textPrimary
+        }
+        Rectangle {
+            id: disabledBadge
+            objectName: "inspectorDisabledBadge"
+            visible: root.hasSelection && root.flag("disabled")
+            anchors.right: tempoLabel.visible ? tempoLabel.left : durationText.left
+            anchors.rightMargin: Theme.s2
+            anchors.verticalCenter: parent.verticalCenter
+            width: disabledLabel.implicitWidth + Theme.s2
+            height: Theme.fsLabel + 6
+            radius: Theme.rControl
+            color: Theme.controlBg
+            border.width: Theme.hairline
+            border.color: Theme.warning
+            Text {
+                id: disabledLabel
+                anchors.centerIn: parent
+                text: qsTr("Disabled")
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fsLabel - 1
+                font.weight: Theme.wHeading
+                color: Theme.warning
+            }
         }
         // The tempo of the clip's mapped music, as the clip plays it.
         Text {
@@ -1213,7 +1264,14 @@ Rectangle {
                             tip: colourRow.tip
                             text: colourRow.value
                             validator: RegularExpressionValidator { regularExpression: colourRow.withAlpha ? /#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})/ : /#[0-9a-fA-F]{6}/ }
-                            onEditingFinished: if (acceptableInput && text.toLowerCase() !== colourRow.value) colourRow.colourEdited(text.toLowerCase())
+                            onEditingFinished: {
+                                if (acceptableInput && text.toLowerCase() !== colourRow.value)
+                                    colourRow.colourEdited(text.toLowerCase())
+                                else if (!acceptableInput)
+                                    text = Qt.binding(function () { return colourRow.value })
+                            }
+                            onActiveFocusChanged: if (!activeFocus && !acceptableInput) text = Qt.binding(function () { return colourRow.value })
+                            Keys.onEscapePressed: { text = Qt.binding(function () { return colourRow.value }); focus = false }
                         }
                     }
 
@@ -1907,12 +1965,16 @@ Rectangle {
                         width: parent.width
                         visible: root.isTitle
                         text: root.hasSelection
-                              ? [root.shownClip.titleSize || "medium",
-                                 root.shownClip.titleAlign || "centre",
-                                 root.shownClip.titleWeight === "bold" ? "bold" : "",
-                                 root.shownClip.titleItalic === true ? "italic" : "",
-                                 root.shownClip.titleBg ? "box" : "",
-                                 root.shownClip.titleOutline === false ? "no outline" : ""]
+                              ? [root.shownClip.titleSize === "small" ? qsTr("small")
+                                 : root.shownClip.titleSize === "large" ? qsTr("large")
+                                 : !root.shownClip.titleSize || root.shownClip.titleSize === "medium" ? qsTr("medium") : root.shownClip.titleSize,
+                                 root.shownClip.titleAlign === "left" ? qsTr("left")
+                                 : root.shownClip.titleAlign === "right" ? qsTr("right")
+                                 : !root.shownClip.titleAlign || root.shownClip.titleAlign === "centre" || root.shownClip.titleAlign === "center" ? qsTr("centre") : root.shownClip.titleAlign,
+                                 root.shownClip.titleWeight === "bold" ? qsTr("bold") : "",
+                                 root.shownClip.titleItalic === true ? qsTr("italic") : "",
+                                 root.shownClip.titleBg ? qsTr("box") : "",
+                                 root.shownClip.titleOutline === false ? qsTr("no outline") : ""]
                                     .filter(function (w) { return w !== "" }).join(" · ")
                               : ""
                         font.family: Theme.monoFamily
@@ -1988,7 +2050,7 @@ Rectangle {
                         property var chosen: undefined
                         value: chosen !== undefined ? chosen : root.hasStab ? root.shownClip.stab.shakiness : 4
                         onEdited: function (v) { chosen = v }
-                        Connections { target: root; function onClipChanged() { shakinessField.chosen = undefined } }
+                        Connections { target: root; function onShownClipChanged() { shakinessField.chosen = undefined } }
                     }
                     SliderField {
                         id: smoothingField
@@ -1999,7 +2061,7 @@ Rectangle {
                         property var chosen: undefined
                         value: chosen !== undefined ? chosen : root.hasStab ? root.shownClip.stab.smoothing : 15
                         onEdited: function (v) { chosen = v }
-                        Connections { target: root; function onClipChanged() { smoothingField.chosen = undefined } }
+                        Connections { target: root; function onShownClipChanged() { smoothingField.chosen = undefined } }
                         // On a stabilised clip a new smoothing re-applies the
                         // same analysis at once.
                         onEditingFinished: function (v) {
@@ -2100,7 +2162,7 @@ Rectangle {
                     expanded: true
                     visible: !root.isTitle
                     modified: root.hasLevel
-                    onReset: { root.volumeEdited(0); root.panEdited(0) }
+                    onReset: { if (root.keyCount("volumeKf") > 0) root.volumeKeyframesCleared(); root.volumeEdited(0); root.panEdited(0) }
 
                     SliderField {
                         width: parent.width
@@ -2201,7 +2263,11 @@ Rectangle {
                         width: parent.width
                         label: qsTr("Normalise loudness (−23 LUFS)")
                         checked: root.flag("normalize")
-                        onClicked: root.normalizeToggled(!root.flag("normalize"))
+                        onClicked: {
+                            const next = !root.flag("normalize")
+                            checked = Qt.binding(function () { return root.flag("normalize") })
+                            root.normalizeToggled(next)
+                        }
                     }
                 }
 
@@ -2224,6 +2290,27 @@ Rectangle {
                         value: root.num("fadeOut", 0)
                         from: 0; to: Math.max(0, root.num("frames", 1)); fps: root.num("fps", 25)
                         onValueEdited: function (v) { root.fadeLengthsEdited(root.num("fadeIn", 0), v) }
+                    }
+                    Row {
+                        width: parent.width
+                        spacing: Theme.s2
+                        Text {
+                            text: qsTr("Fade curve")
+                            width: 84
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fsLabel
+                            color: Theme.textSecondary
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        ComboField {
+                            objectName: "audioFadeCurveCombo"
+                            tip: qsTr("Shape of the ramps at the clip's fade in and fade out")
+                            width: parent.width - 84 - Theme.s2 * 2
+                            model: [qsTr("Logarithmic"), qsTr("Linear"), qsTr("Equal power"), qsTr("Smooth")]
+                            currentIndex: Math.max(0, root.audioFadeCurves.indexOf(root.audioFadeCurve))
+                            onActivated: function (i) { root.audioFadeCurveSelected(root.audioFadeCurves[i]) }
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
                     }
                 }
             }
@@ -2276,7 +2363,10 @@ Rectangle {
                         width: parent.width
                         label: qsTr("Fade in")
                         checked: root.flag("fadeIn")
-                        onClicked: root.fadeInToggled()
+                        onClicked: {
+                            checked = Qt.binding(function () { return root.flag("fadeIn") })
+                            root.fadeInToggled()
+                        }
                     }
                     NumberRow {
                         objectName: "fadeInRow"
@@ -2292,7 +2382,10 @@ Rectangle {
                         tip: qsTr("Fade the clip away to nothing at its tail")
                         label: qsTr("Fade out")
                         checked: root.flag("fadeOut")
-                        onClicked: root.fadeOutToggled()
+                        onClicked: {
+                            checked = Qt.binding(function () { return root.flag("fadeOut") })
+                            root.fadeOutToggled()
+                        }
                     }
                     NumberRow {
                         width: parent.width
@@ -2307,7 +2400,10 @@ Rectangle {
                         tip: qsTr("Dissolve from this clip into the next one across the cut")
                         label: qsTr("Cross dissolve into next clip")
                         checked: root.flag("mixOut")
-                        onClicked: root.dissolveToggled()
+                        onClicked: {
+                            checked = Qt.binding(function () { return root.flag("mixOut") })
+                            root.dissolveToggled()
+                        }
                     }
                     NumberRow {
                         objectName: "dissolveRow"
@@ -2400,7 +2496,10 @@ Rectangle {
                         label: qsTr("Clip enabled")
                         visible: !root.onTrack
                         checked: !root.flag("disabled")
-                        onClicked: root.enabledToggled()
+                        onClicked: {
+                            checked = Qt.binding(function () { return !root.flag("disabled") })
+                            root.enabledToggled()
+                        }
                     }
                 }
 
@@ -2410,8 +2509,9 @@ Rectangle {
                     width: parent.width
                     title: qsTr("Applied")
                     expanded: true
-                    readonly property int count: (root.hasColor ? 1 : 0) + (root.hasCrop ? 1 : 0)
-                                                 + (root.hasTransform ? 1 : 0) + (root.hasSpeed ? 1 : 0)
+                    readonly property int count: (root.hasColor || root.animated("color") ? 1 : 0)
+                                                 + (root.hasCrop || root.animated("crop") ? 1 : 0)
+                                                 + (root.hasTransform || root.animated("rect") ? 1 : 0) + (root.hasSpeed ? 1 : 0)
                                                  + (root.hasEq ? 1 : 0) + (root.hasLevel ? 1 : 0)
                                                  + (root.hasOpacity ? 1 : 0) + (root.hasBlend ? 1 : 0)
                                                  + (root.hasLens ? 1 : 0) + (root.hasStab ? 1 : 0)

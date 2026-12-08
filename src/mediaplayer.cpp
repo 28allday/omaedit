@@ -33,7 +33,7 @@ MediaPlayer::~MediaPlayer() {
 }
 
 bool MediaPlayer::open(const QString &path) {
-    close();
+    close(true);
 
     QString decodePath=path;
     const QFileInfo info(path);
@@ -95,14 +95,27 @@ bool MediaPlayer::isStillPath(const QString &path) {
     return stills.contains(QFileInfo(path).suffix().toLower()) && !AnimatedWebP::inspect(path).animated;
 }
 
-void MediaPlayer::close() {
+void MediaPlayer::close() { close(false); }
+
+void MediaPlayer::close(bool keepEngine) {
     m_media.reset();
     sws_freeContext(m_convert);
     m_convert = nullptr;
     m_native.reset();m_workingManagement.clear();m_sourceMetadata.clear();m_path.clear();
     m_facts = media::Probe{};m_colour.clear();m_sound.reset();m_soundTried=false;
     m_document.reset();
-    m_single = Single{}; m_engineDrew = false;
+    std::unique_ptr<Timeline> keptTimeline;
+    const bool cpu = m_single.cpu;
+    if (keepEngine && m_single.timeline) {
+        keptTimeline = std::move(m_single.timeline);
+        keptTimeline->clear();
+    }
+    m_single = Single{};
+    if (keepEngine) {
+        m_single.cpu = cpu;
+        m_single.timeline = std::move(keptTimeline);
+    }
+    m_engineDrew = false;
     m_sourceDirectory.reset(); m_sourceFile.reset(); m_decodePath.clear();
 }
 
@@ -113,14 +126,17 @@ void MediaPlayer::drawOnEngine(const QString &original, const QVariantMap &proje
     if (m_single.wanted && m_single.original == original && m_single.project == project && m_single.mode == mode
         && m_single.sources.value(original) == sources.value(original)) return;
     const bool cpu = m_single.cpu;
+    std::unique_ptr<Timeline> keptTimeline = std::move(m_single.timeline);
+    if (keptTimeline) keptTimeline->clear();
     m_single = Single{};
     m_single.wanted = true; m_single.cpu = cpu;
+    m_single.timeline = std::move(keptTimeline);
     m_single.original = original; m_single.project = project; m_single.sources = sources; m_single.mode = mode;
 }
 
 void MediaPlayer::setEngineOnCpu(bool cpu) {
     if (m_single.cpu == cpu) return;
-    m_single.cpu = cpu; m_single.timeline.reset();
+    m_single.cpu = cpu; m_single.configured = false; m_single.timeline.reset();
 }
 
 // The timeline that draws this file, or null when the native decoder does.
@@ -129,15 +145,23 @@ Timeline *MediaPlayer::single() {
     if (!m_single.wanted || m_single.refused || qEnvironmentVariable("OMAEDIT_SOURCE_VIEWER") == QLatin1String("native")) return nullptr;
     if (!m_facts.valid || !m_facts.hasVideo || !m_colour.isEmpty()) return nullptr;
     if (!m_workingManagement.value("enabled").toBool() || m_workingManagement.value("engine") != QLatin1String("ocio")) return nullptr;
-    if (m_single.timeline && m_single.management == m_workingManagement) return m_single.timeline.get();
-    m_single.timeline.reset();
+    if (m_single.timeline && m_single.configured && m_single.management == m_workingManagement) return m_single.timeline.get();
+    m_single.configured = false;
     m_single.management = m_workingManagement;
-    const auto refuse = [this]() -> Timeline * { m_single.refused = true; return nullptr; };
+    const auto refuse = [this]() -> Timeline * {
+        m_single.refused = true;
+        m_single.configured = false;
+        if (m_single.timeline) m_single.timeline->clear();
+        return nullptr;
+    };
     // A sensor recording is developed by the native decoder (RawPixels).
     if (m_facts.metadata.value(QStringLiteral("videoCodec")).toString() == QLatin1String("prores_raw")
         || m_facts.metadata.value(QStringLiteral("pixelFormat")).toString().contains(QLatin1String("bayer"))) return refuse();
-    auto timeline = std::make_unique<Timeline>();
+    if (!m_single.timeline) m_single.timeline = std::make_unique<Timeline>();
+    else m_single.timeline->clear();
+    Timeline *timeline = m_single.timeline.get();
     timeline->setEngineOnCpu(m_single.cpu);
+    timeline->setDecoderLimits(1, 256LL << 20, 0, 1);
     // Its own shape: the frame and the clock follow the clip.
     QVariantMap project = m_single.project;
     project[QStringLiteral("custom")] = false;
@@ -153,8 +177,8 @@ Timeline *MediaPlayer::single() {
         && !timeline->setGradeAt(0, 0, QVariantMap{{QStringLiteral("management"), m_workingManagement}})) return refuse();
     // A picture for a picture, on the file's clock, and all of it drawn by the engine.
     if (timeline->frameCount() != frameCount() || std::abs(timeline->fps() - fps()) > 1e-6 || !timeline->engineRendering()) return refuse();
-    m_single.timeline = std::move(timeline);
-    return m_single.timeline.get();
+    m_single.configured = true;
+    return timeline;
 }
 
 double MediaPlayer::fps() const {
@@ -300,7 +324,7 @@ MediaPlayer::Decoded MediaPlayer::decodeAt(int position, bool withAudio, int fre
             }
         }
         // The native decoder made the picture the engine could not: the file is its.
-        if (engineFailed && !out.image.isNull()) { m_single.refused = true; m_single.timeline.reset(); }
+        if (engineFailed && !out.image.isNull()) { m_single.refused = true; m_single.configured = false; if (m_single.timeline) m_single.timeline->clear(); }
         if (withAudio) out.audio = soundAt(position, frequency, channels);
         RenderScope::fail(out.error);
         out.cancelled = RenderScope::cancelled();

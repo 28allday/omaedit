@@ -25,7 +25,13 @@ void LoudnessPass::analyzed(int percent, const QVariantMap &values, const QList<
         a.insert(QStringLiteral("values"), m_result.value(QStringLiteral("values")));
         a.insert(QStringLiteral("history"), m_result.value(QStringLiteral("history")));
     }
-    if (values.contains("error")) { a.remove("values"); a.remove("history"); emit message(values.value("error").toString()); }
+    if (values.contains("error")) {
+        const QString note = values.value("error").toString();
+        a.remove("values");
+        a.remove("history");
+        if (!note.isEmpty()) a.insert(QStringLiteral("note"), note);
+        emit message(note);
+    }
     m_result = a;
     emit changed();
 }

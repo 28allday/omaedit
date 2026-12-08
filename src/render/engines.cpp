@@ -1,4 +1,5 @@
 #include "engines.h"
+#include "decoder.h"
 
 extern "C" {
 #include <libavutil/buffer.h>
@@ -101,6 +102,13 @@ AVBufferRef *device(int *index) {
     return s.device;
 }
 
+struct VideoHooks {
+    VideoHooks() {
+        SuiteVideo::setLoaderLock(&engine::loaderMutex());
+        SuiteVideo::setSharedVulkanDevice(&render::sharedDevice);
+    }
+} registerVideoHooks;
+
 }  // namespace
 
 std::unique_ptr<engine::Engine> createEngine() {
@@ -122,7 +130,10 @@ std::unique_ptr<engine::Engine> createEngine() {
         // FFmpeg's device would not take an engine, or there is none: one of its own.
         if (!made) made = engine::createVulkanEngine(ranked[i], &why);
     }
-    av_buffer_unref(&dev);
+    if (dev) {
+        std::lock_guard<std::recursive_mutex> loader(engine::loaderMutex());
+        av_buffer_unref(&dev);
+    }
     return made ? std::move(made) : engine::createCpuEngine();
 }
 

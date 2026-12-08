@@ -1,14 +1,18 @@
 #include "theme.h"
 
 #include <QColor>
+#include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
 #include <QDBusReply>
 #include <QDBusVariant>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QHash>
+#include <QPointer>
 #include <QQmlEngine>
 #include <QStyleHints>
 #include <QTextStream>
@@ -36,12 +40,31 @@ QVariant unwrapVariant(QVariant value) {
     return value;
 }
 
-// One portal setting, or an invalid variant when the portal is missing or slow.
-// The short timeout keeps a stalled portal off the GUI thread.
-QVariant portalSetting(const QString &nameSpace, const QString &key) {
+struct PortalCache {
+    QVariant colorScheme;
+    QVariant textScale;
+    bool schemePending = false;
+    bool scalePending = false;
+};
+
+QHash<const OmarchyTheme *, PortalCache> &portalCaches() {
+    static QHash<const OmarchyTheme *, PortalCache> caches;
+    return caches;
+}
+
+// Asynchronous portal Read so a slow or absent portal never blocks the GUI thread.
+void queryPortalAsync(OmarchyTheme *theme, const QString &nameSpace, const QString &key, bool isScheme) {
+    if (!theme || (qApp && qApp->property("omaedit.agent").toBool()))
+        return;
     const QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected())
-        return {};
+        return;
+
+    PortalCache &cache = portalCaches()[theme];
+    bool &pending = isScheme ? cache.schemePending : cache.scalePending;
+    if (pending)
+        return;
+    pending = true;
 
     QDBusMessage request = QDBusMessage::createMethodCall(
         QStringLiteral("org.freedesktop.portal.Desktop"),
@@ -50,11 +73,26 @@ QVariant portalSetting(const QString &nameSpace, const QString &key) {
         QStringLiteral("Read"));
     request << nameSpace << key;
 
-    const QDBusReply<QDBusVariant> reply(bus.call(request, QDBus::Block, 150));
-    if (!reply.isValid())
-        return {};
-
-    return reply.value().variant();
+    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(request, 150), theme);
+    QPointer<OmarchyTheme> guard(theme);
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, theme, [watcher, guard, isScheme] {
+        watcher->deleteLater();
+        if (!guard)
+            return;
+        auto it = portalCaches().find(guard.data());
+        if (it == portalCaches().end())
+            return;
+        (isScheme ? it->schemePending : it->scalePending) = false;
+        const QDBusReply<QDBusVariant> reply(*watcher);
+        if (!reply.isValid())
+            return;
+        const QVariant value = reply.value().variant();
+        QVariant &slot = isScheme ? it->colorScheme : it->textScale;
+        if (slot == value)
+            return;
+        slot = value;
+        guard->reload();
+    });
 }
 
 bool portalSchemeIsDark(const QVariant &value, bool *known) {
@@ -92,18 +130,26 @@ OmarchyTheme *OmarchyTheme::instance() {
 }
 
 OmarchyTheme::OmarchyTheme(QObject *parent) : QObject(parent) {
+    portalCaches().insert(this, {});
+    connect(this, &QObject::destroyed, [self = static_cast<const OmarchyTheme *>(this)] {
+        portalCaches().remove(self);
+    });
+
     if (QGuiApplication::styleHints()) {
         connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged,
                 this, &OmarchyTheme::reload);
     }
 
-    QDBusConnection::sessionBus().connect(
-        QString(),
-        QStringLiteral("/org/freedesktop/portal/desktop"),
-        QStringLiteral("org.freedesktop.portal.Settings"),
-        QStringLiteral("SettingChanged"),
-        this,
-        SLOT(handlePortalSettingChanged(QString,QString,QDBusVariant)));
+    const bool agent = qApp && qApp->property("omaedit.agent").toBool();
+    if (!agent) {
+        QDBusConnection::sessionBus().connect(
+            QString(),
+            QStringLiteral("/org/freedesktop/portal/desktop"),
+            QStringLiteral("org.freedesktop.portal.Settings"),
+            QStringLiteral("SettingChanged"),
+            this,
+            SLOT(handlePortalSettingChanged(QString,QString,QDBusVariant)));
+    }
 
     // A theme switch swaps the `current` symlink, so the watch paths have to be
     // re-armed every time, not just at startup.
@@ -111,6 +157,10 @@ OmarchyTheme::OmarchyTheme(QObject *parent) : QObject(parent) {
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &OmarchyTheme::reload);
 
     reload();
+    if (!agent) {
+        queryPortalAsync(this, QStringLiteral("org.freedesktop.appearance"), QStringLiteral("color-scheme"), true);
+        queryPortalAsync(this, QStringLiteral("org.gnome.desktop.interface"), QStringLiteral("text-scaling-factor"), false);
+    }
 }
 
 QString OmarchyTheme::fixedAccent() {
@@ -224,9 +274,13 @@ void OmarchyTheme::reload() {
 void OmarchyTheme::handlePortalSettingChanged(const QString &nameSpace, const QString &key,
                                               const QDBusVariant &value) {
     Q_UNUSED(nameSpace)
-    Q_UNUSED(value)
-    if (key == QStringLiteral("color-scheme") || key == QStringLiteral("text-scaling-factor"))
+    if (key == QStringLiteral("color-scheme")) {
+        portalCaches()[this].colorScheme = value.variant();
         reload();
+    } else if (key == QStringLiteral("text-scaling-factor")) {
+        portalCaches()[this].textScale = value.variant();
+        reload();
+    }
 }
 
 void OmarchyTheme::watchTheme() {
@@ -253,8 +307,7 @@ void OmarchyTheme::watchTheme() {
 
 bool OmarchyTheme::detectDarkMode() const {
     bool known = false;
-    const QVariant scheme = portalSetting(QStringLiteral("org.freedesktop.appearance"),
-                                          QStringLiteral("color-scheme"));
+    const QVariant scheme = portalCaches().value(this).colorScheme;
     if (scheme.isValid()) {
         const bool dark = portalSchemeIsDark(scheme, &known);
         if (known)
@@ -271,8 +324,7 @@ bool OmarchyTheme::detectDarkMode() const {
 }
 
 qreal OmarchyTheme::detectTextScale() const {
-    const QVariant factor = portalSetting(QStringLiteral("org.gnome.desktop.interface"),
-                                          QStringLiteral("text-scaling-factor"));
+    const QVariant factor = portalCaches().value(this).textScale;
     return factor.isValid() ? sanitizedTextScale(factor) : 1.0;
 }
 

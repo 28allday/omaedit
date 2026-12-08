@@ -841,16 +841,13 @@ EncoderSettings encoderSettings(const QVariantMap &in, double fps, bool mezzanin
                 if (const QString encoder = apvEncoder(); !encoder.isEmpty())
                     s.pipeEncoder = QStringList{encoder} + apvEncoderOptions(spec, fps);
                 s.pipeStream = QStringLiteral("apv");
-                const QString container = str(spec, "container", QStringLiteral("mov"));
-                if (container == QStringLiteral("mov") || container == QStringLiteral("mp4"))
-                    s.movflags = QStringLiteral("+faststart");
             }
             const QString hw = str(spec, "hw");
-            if (hw == QStringLiteral("vaapi")) {
+            if (hw == QStringLiteral("vaapi") && s.vcodec.endsWith(QLatin1String("_vaapi"))) {
                 s.hw = hw;
                 s.hwDevice = spec.value(QStringLiteral("vaapiDevice"), defaultVaapiDevice()).toString();
                 s.hwFormat = spec.value(QStringLiteral("bitDepth")).toInt() >= 10 || isHdr(spec) ? QStringLiteral("p010le") : QStringLiteral("nv12");
-            } else if (hw == QStringLiteral("vulkan")) {
+            } else if (hw == QStringLiteral("vulkan") && s.vcodec.endsWith(QLatin1String("_vulkan"))) {
                 s.hw = hw;
                 s.hwFormat = s.pixFmt;
             }
@@ -863,16 +860,14 @@ EncoderSettings encoderSettings(const QVariantMap &in, double fps, bool mezzanin
         s.trc = ct.trc;
         s.matrix = ct.matrix;
         s.range = str(spec, "range", QStringLiteral("tv")) == QStringLiteral("pc") ? QStringLiteral("pc") : QStringLiteral("tv");
-        if (str(spec, "vcodec") == QStringLiteral("hevc") || str(spec, "vcodec") == QStringLiteral("h264"))
+        const QString container = str(spec, "container", QStringLiteral("mp4"));
+        if (!mezzanine && (container == QStringLiteral("mp4") || container == QStringLiteral("mov")))
             s.movflags = QStringLiteral("+faststart");
         if (!mezzanine && str(spec, "vcodec") == QStringLiteral("prores")) {
             const ColourTags header = proresHeaderTags(spec);
             s.headerPrimaries = header.primaries;
             s.headerTrc = header.trc;
             s.headerMatrix = header.matrix;
-            const QString container = str(spec, "container", QStringLiteral("mov"));
-            if (container == QStringLiteral("mov") || container == QStringLiteral("mp4"))
-                s.movflags = QStringLiteral("+faststart");
         }
         if (!mezzanine && isHdr(spec)) {
             const QVariantMap hdr = spec.value(QStringLiteral("hdr")).toMap();
@@ -1073,8 +1068,9 @@ static QStringList ffmpegEncodeArgs(const QVariantMap &in, double timelineFps,
     QStringList a{ffmpeg, QStringLiteral("-y"), QStringLiteral("-nostdin"),
                   QStringLiteral("-loglevel"), QStringLiteral("error"),
                   QStringLiteral("-progress"), QStringLiteral("pipe:1")};
-    const bool vaapi = str(spec, "hw") == QStringLiteral("vaapi");
-    const bool vulkan = str(spec, "hw") == "vulkan";
+    const QString enc = videoEncoder(spec);
+    const bool vaapi = str(spec, "hw") == QStringLiteral("vaapi") && enc.endsWith(QLatin1String("_vaapi"));
+    const bool vulkan = str(spec, "hw") == QLatin1String("vulkan") && enc.endsWith(QLatin1String("_vulkan"));
     if (vulkan)
         a << "-init_hw_device" << "vulkan=omaedit" << "-filter_hw_device" << "omaedit";
     if (vaapi)
@@ -1098,7 +1094,7 @@ static QStringList ffmpegEncodeArgs(const QVariantMap &in, double timelineFps,
     if (!vf.isEmpty())
         a << QStringLiteral("-vf") << vf.join(QLatin1Char(','));
     a << QStringLiteral("-r") << rationalRate(fps);
-    a << QStringLiteral("-c:v") << videoEncoder(spec);
+    a << QStringLiteral("-c:v") << enc;
     const auto opts = videoOptions(spec, fps);
     for (const auto &kv : opts) {
         if (kv.first == QStringLiteral("b"))
@@ -1283,7 +1279,9 @@ QStringList ffmpegMuxSubtitleArgs(const QVariantMap &in, const QString &input,
                          : container == QStringLiteral("webm") ? QStringLiteral("webvtt")
                                                                 : QStringLiteral("mov_text");
     QStringList a{ffmpeg, QStringLiteral("-y"), QStringLiteral("-nostdin"),
-                  QStringLiteral("-loglevel"), QStringLiteral("error"), QStringLiteral("-i"), input};
+                  QStringLiteral("-loglevel"), QStringLiteral("error"),
+                  QStringLiteral("-progress"), QStringLiteral("pipe:1"),
+                  QStringLiteral("-i"), input};
     for (const SubtitleStream &s : streams) a << QStringLiteral("-i") << s.file;
     // The pictures and the sound: the file's timecode track is not a
     // stream to copy, it is made again from the timecode the pictures carry.

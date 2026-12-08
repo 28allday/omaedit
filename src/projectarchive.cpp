@@ -1,4 +1,5 @@
 #include "projectarchive.h"
+#include "interchange.h"
 #include "projectfile.h"
 #include "projectsafety.h"
 #include <QCryptographicHash>
@@ -139,6 +140,24 @@ QVariant shift(const QVariant &value, const QMap<QString, int> &starts, const QM
             }
         if (meta.contains("duration"))
             meta["duration"] = length;
+        if (offset > 0) {
+            const QString oldTc = meta.value("timecode").toString().trimmed();
+            const bool drop = oldTc.contains(QLatin1Char(';'));
+            if (meta.contains("timecodeFrames") && meta.value("timecodeFrames").toLongLong() >= 0)
+                meta["timecodeFrames"] = meta.value("timecodeFrames").toLongLong() + offset;
+            if (meta.contains("startTimecodeFrames") && meta.value("startTimecodeFrames").toLongLong() >= 0)
+                meta["startTimecodeFrames"] = meta.value("startTimecodeFrames").toLongLong() + offset;
+            if (!oldTc.isEmpty()) {
+                bool ok = false;
+                const qint64 base = Interchange::timecodeFrames(oldTc, fps, &ok);
+                if (ok) {
+                    const qint64 shifted = base + offset;
+                    meta["timecode"] = Interchange::timecode(shifted, fps, drop);
+                    if (!meta.contains("timecodeFrames"))
+                        meta["timecodeFrames"] = shifted;
+                }
+            }
+        }
         // Transcript timestamps are source-relative milliseconds.
         if (meta.contains("transcript")) {
             QVariantList lines;
@@ -262,8 +281,11 @@ void ProjectArchive::start(const QVariantMap &document, const QString &folder, c
                 if(const auto sound=camera.value("sound").toMap().value("path").toString();!sound.isEmpty())wholeSources.insert(sound);
                 for(const auto &value:camera.value("recordings").toList())wholeSources.insert(value.toMap().value("path").toString());
             };
-            for(const auto &value:ProjectSafety::libraryRecords(doc.value("library").toStringList()))
-                keepCamera(value.toMap().value("logging").toMap());
+            for (const auto &value : ProjectSafety::libraryRecords(doc.value("library").toStringList())) {
+                const auto record = value.toMap();
+                keepCamera(record.value("meta").toMap());
+                keepCamera(record.value("logging").toMap());
+            }
             for(const auto &value:ProjectSafety::clipEntries(doc))
                 keepCamera(QJsonDocument::fromJson(value.toMap().value("mcam").toString().toUtf8()).toVariant().toMap());
             for (const auto &v : ProjectSafety::clipEntries(doc)) {
@@ -282,6 +304,7 @@ void ProjectArchive::start(const QVariantMap &document, const QString &folder, c
                          !e.contains("retime") && !e.contains("audioTiming") && !interpreted &&
                          !e.contains("freeze") && !e.contains("sourceOrigin") && e.value("stab").toMap().isEmpty() &&
                          !e.contains("renderOriginal") &&
+                         meta.value("videoCodec").toString() != QLatin1String("prores_raw") &&
                          !wholeSources.contains(path) && e.value("proxyPath").toString().isEmpty() &&
                          e.value("originalPath").toString().isEmpty() &&
                          e.value("sourceMeta").toMap().value("proxyPath").toString().isEmpty() &&
@@ -326,14 +349,19 @@ void ProjectArchive::start(const QVariantMap &document, const QString &folder, c
                         bool video = false, audio = false, matching = true;
                         int videoStreams = 0, audioStreams = 0;
                         double duration = meta.value("format").toMap().value("duration").toDouble();
+                        QString sourceTc = meta.value("format").toMap().value("tags").toMap().value("timecode").toString().trimmed();
                         for (const auto &s : meta.value("streams").toList()) {
                             const auto stream = s.toMap();
+                            if (sourceTc.isEmpty())
+                                sourceTc = stream.value("tags").toMap().value("timecode").toString().trimmed();
                             const auto kind = stream.value("codec_type").toString();
                             audio |= kind == "audio";
                             if (kind == "audio") ++audioStreams;
                             if (kind == "video") {
                                 ++videoStreams;
                                 video = true;
+                                if (stream.value("codec_name").toString() == QLatin1String("prores_raw"))
+                                    matching = false;
                                 const auto rate = stream.value("avg_frame_rate").toString().split('/');
                                 const double sfps =
                                     rate.size() == 2 ? rate[0].toDouble() / qMax(1., rate[1].toDouble()) : 0.;
@@ -360,6 +388,15 @@ void ProjectArchive::start(const QVariantMap &document, const QString &folder, c
                                             .arg(first / fps, 0, 'f', 9)
                                             .arg((last + 1) / fps, 0, 'f', 9)
                                      << "-c:a" << "pcm_s24le";
+                            if (!sourceTc.isEmpty()) {
+                                bool ok = false;
+                                const qint64 base = Interchange::timecodeFrames(sourceTc, fps, &ok);
+                                const QString outTc = ok && first > 0
+                                    ? Interchange::timecode(base + first, fps, sourceTc.contains(QLatin1Char(';')))
+                                    : sourceTc;
+                                if (video) args << "-timecode" << outTc;
+                                args << "-metadata" << QStringLiteral("timecode=%1").arg(outTc);
+                            }
                             args << stage.filePath("Media/" + fileName);
                             QProcess encode;
                             progress(qRound(95. * done / qMax(1, paths.size())),

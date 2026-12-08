@@ -775,7 +775,8 @@ struct TimelineRenderer::State {
     // A decoded picture read as the clip's input settings say: how its
     // Y'CbCr is read when the file says otherwise or nothing.
     static void readAs(Picture &p, int space) {
-        if (p.kind == Picture::Kind::Yuv && (space == 601 || space == 709 || space == 2020))
+        if ((p.kind == Picture::Kind::Yuv || p.kind == Picture::Kind::Gpu) &&
+            (space == 601 || space == 709 || space == 2020))
             p.yuv.matrix = space == 601 ? engine::YuvMatrix::BT601 : space == 2020 ? engine::YuvMatrix::BT2020 : engine::YuvMatrix::BT709;
     }
     // The threads that read: enough for a frame of many layers, each of which
@@ -1957,8 +1958,9 @@ struct TimelineRenderer::State {
                 const auto e = clips.first().toMap();
                 const int local = position - e.value("start").toInt() + e.value("mixIn").toInt();
                 const int below = sourceFor(track + QStringLiteral("/adjust"));
+                const bool transparent = depth || managedTimeline || project.value("transparent").toBool();
                 engine.compositeInto(below, size.width(), size.height(), layers,
-                                     depth ? engine::Color{0, 0, 0, 0} : engine::Color{0, 0, 0, 1});
+                                     transparent ? engine::Color{0, 0, 0, 0} : engine::Color{0, 0, 0, 1});
                 layers.clear();
                 bool failed = false;
                 if (auto l = finished(e, local, Shown{below, size.width(), size.height(), pixelAspect()}, track + QStringLiteral("/a"),
@@ -2253,11 +2255,19 @@ QImage TimelineRenderer::shown(int position, std::shared_ptr<const engine::Colou
     }
     d->intoViewer = false;
     if (!drawn) return {};
+    bool batchedScopes = false;
     if (scopes) {
-        // Of the working picture, before the display is made of it.
+        // Of the working picture, before the display is made of it. Record into
+        // the same GPU submission as the display pass when supported.
         StageTimer::Scope timed("scopes.count");
-        const bool counted = (!scopes->program || d->engine.prepareProgram(*scopes->program, &why))
-                             && d->engine.countScopes(d->viewer, scopes->program.get(), scopes->layout, scopes->cells);
+        bool counted = !scopes->program || d->engine.prepareProgram(*scopes->program, &why);
+        if (counted) {
+            if (d->engine.recordCountScopes(d->viewer, scopes->program.get(), scopes->layout)) {
+                batchedScopes = true;
+            } else {
+                counted = d->engine.countScopes(d->viewer, scopes->program.get(), scopes->layout, scopes->cells);
+            }
+        }
         d->scopesDeclined = !counted;
         d->scopesDeclinedProgram = counted ? nullptr : scopes->program;
         if (!counted) {
@@ -2279,6 +2289,12 @@ QImage TimelineRenderer::shown(int position, std::shared_ptr<const engine::Colou
     if (pixels.isNull() || pixels.bytesPerLine() != qsizetype(size.width()) * 4
         || !d->engine.readSourceShown(d->viewer, size.width(), size.height(), const_cast<uchar *>(pixels.constBits()))) {
         *error = QStringLiteral("The engine could not read the frame back.");
+        return {};
+    }
+    if (batchedScopes && !d->engine.harvestScopes(scopes->layout, scopes->cells)) {
+        d->scopesDeclined = true;
+        d->scopesDeclinedProgram = scopes->program;
+        *error = cannotCount;
         return {};
     }
     return pixels;

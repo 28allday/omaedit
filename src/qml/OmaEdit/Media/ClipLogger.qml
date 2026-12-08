@@ -318,7 +318,7 @@ Rectangle {
                         objectName: "notesField"
                         anchors.fill: parent
                         text: root.entry.notes !== undefined ? root.entry.notes : ""
-                        placeholderText: qsTr("Describe the shot…")
+                        placeholderText: ""
                         placeholderTextColor: Theme.textMuted
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fsLabel
@@ -327,7 +327,20 @@ Rectangle {
                         selectedTextColor: Theme.accentText
                         wrapMode: TextEdit.Wrap
                         leftPadding: Theme.s1; rightPadding: Theme.s1; topPadding: 3; bottomPadding: 3
+                        topInset: 0; bottomInset: 0; leftInset: 0; rightInset: 0
                         background: null
+                        Text {
+                            anchors.fill: parent
+                            anchors.leftMargin: notes.leftPadding
+                            anchors.rightMargin: notes.rightPadding
+                            anchors.topMargin: notes.topPadding
+                            anchors.bottomMargin: notes.bottomPadding
+                            text: qsTr("Describe the shot…")
+                            visible: notes.text.length === 0 && notes.preeditText.length === 0
+                            font: notes.font
+                            color: Theme.textMuted
+                            wrapMode: Text.Wrap
+                        }
                         Accessible.name: qsTr("Notes")
                         onActiveFocusChanged: if (!activeFocus) commit()
                         Keys.onEscapePressed: { text = Qt.binding(() => root.entry.notes !== undefined ? root.entry.notes : ""); focus = false }
@@ -352,8 +365,11 @@ Rectangle {
         title: qsTr("Edit Clip Marker")
         property string sourceId: ""
         property int oldFrame: -1
-        onAccepted: if (sourceId === (root.entry.libraryId || root.entry.path))
-            root.markerEdited(oldFrame, markerFrame.frame, ["standard", "chapter", "todo", "done"][markerKind.currentIndex], markerText.text, markerNotes.text)
+        onAccepted: {
+            markerFrame.commit()
+            if (sourceId === (root.entry.libraryId || root.entry.path))
+                root.markerEdited(oldFrame, markerFrame.frame, ["standard", "chapter", "todo", "done"][markerKind.currentIndex], markerText.text, markerNotes.text)
+        }
         ColumnLayout {
             width: parent.width
             TimecodeField { id: markerFrame; tip: qsTr("Frame in the source this marker sits on"); fps: root.fps; label: qsTr("Marker position"); onEdited: function (f) { frame = Math.max(0, Math.min(root.frames - 1, f)) } }

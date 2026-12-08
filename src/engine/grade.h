@@ -17,6 +17,7 @@
 namespace engine {
 
 struct ColourProgram;
+struct FilterImage;
 
 // Where things sit in a node's parameter table (GradeOp::table for Correct).
 namespace node {
@@ -58,11 +59,15 @@ struct GradeOp {
     // (a < 0: white, everything keyed). People: the people found in `a`
     // (matting.h, as RemoveBackground) into the target's red, at quality
     // `channel`, `amount` its tighten; white when no model can run.
-    enum class Kind { Correct, Box, Detail, Program, Mask, Grow, Blur, Key, Mix, Sum, Split, Copy, Clear, MatteView, People };
+    // ExternalMatte: `image` bilinearly stretched to the picture's size
+    // (alpha when channel is 1, else 11/32 R + 16/32 G + 5/32 B), times `a`'s
+    // mask (when a >= 0), clamped to 0..1 into the target's red.
+    enum class Kind { Correct, Box, Detail, Program, Mask, Grow, Blur, Key, Mix, Sum, Split, Copy, Clear, MatteView, People, ExternalMatte };
     Kind kind = Kind::Copy;
     int target = 0, a = 0, b = -1, mask = -1;
     std::shared_ptr<const std::vector<float>> table;
     std::shared_ptr<const ColourProgram> program;
+    std::shared_ptr<const FilterImage> image;
     float amount = 1.f;
     int channel = 0;
     bool operator==(const GradeOp &) const = default;

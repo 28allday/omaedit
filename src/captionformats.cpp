@@ -8,6 +8,7 @@
 #include <QHash>
 #include <QMap>
 #include <QRegularExpression>
+#include <QStringDecoder>
 #include <QXmlStreamReader>
 #include <QtAlgorithms>
 #include <QtMath>
@@ -191,7 +192,8 @@ QString writeItt(const QVariantList &cues, double fps, const WriteOptions &optio
     const QString language = options.language.isEmpty() ? QStringLiteral("und") : options.language;
     const QString align = options.align == QLatin1String("left") ? QStringLiteral("left")
                           : options.align == QLatin1String("right") ? QStringLiteral("right") : QStringLiteral("center");
-    const QString region = options.place == QLatin1String("top") ? QStringLiteral("top") : QStringLiteral("bottom");
+    const QString region = options.place == QLatin1String("top") ? QStringLiteral("top")
+                           : options.place == QLatin1String("centre") ? QStringLiteral("centre") : QStringLiteral("bottom");
     QString out;
     out += QStringLiteral("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out += QStringLiteral("<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\""
@@ -201,6 +203,9 @@ QString writeItt(const QVariantList &cues, double fps, const WriteOptions &optio
                .arg(xmlEscaped(language)).arg(frameRate)
                .arg(slowed ? QStringLiteral("1000 1001") : QStringLiteral("1 1"))
                .arg(ntsc && frameRate == 30 ? QStringLiteral("dropNTSC") : QStringLiteral("nonDrop"));
+    const QString centreRegion = options.place == QLatin1String("centre")
+        ? QStringLiteral("      <region xml:id=\"centre\" tts:origin=\"0% 42%\" tts:extent=\"100% 16%\" tts:textAlign=\"%1\" tts:displayAlign=\"center\"/>\n").arg(align)
+        : QString();
     out += QStringLiteral("  <head>\n"
                           "    <styling>\n"
                           "      <style xml:id=\"normal\" tts:fontFamily=\"sansSerif\" tts:fontWeight=\"normal\" tts:fontStyle=\"normal\""
@@ -208,20 +213,22 @@ QString writeItt(const QVariantList &cues, double fps, const WriteOptions &optio
                           "    </styling>\n"
                           "    <layout>\n"
                           "      <region xml:id=\"top\" tts:origin=\"0% 0%\" tts:extent=\"100% 15%\" tts:textAlign=\"%1\" tts:displayAlign=\"before\"/>\n"
+                          "%2"
                           "      <region xml:id=\"bottom\" tts:origin=\"0% 85%\" tts:extent=\"100% 15%\" tts:textAlign=\"%1\" tts:displayAlign=\"after\"/>\n"
                           "    </layout>\n"
-                          "  </head>\n").arg(align);
+                          "  </head>\n").arg(align, centreRegion);
     out += QStringLiteral("  <body style=\"normal\" region=\"%1\">\n    <div>\n").arg(region);
     for (const QVariant &v : cues) {
         const QVariantMap cue = v.toMap();
-        const int start = cue.value(QStringLiteral("start")).toInt();
-        const int frames = cue.value(QStringLiteral("frames")).toInt();
+        const qint64 start = cue.value(QStringLiteral("start")).toLongLong();
+        const qint64 frames = cue.value(QStringLiteral("frames")).toLongLong();
         const QString text = cueText(cue);
         if (frames < 1 || text.isEmpty()) continue;
         QStringList lines = text.split(QLatin1Char('\n'));
         for (QString &line : lines) line = xmlEscaped(line.trimmed());
         out += QStringLiteral("      <p begin=\"%1\" end=\"%2\" region=\"%3\">%4</p>\n")
-                   .arg(ttmlTime(start, fps), ttmlTime(start + frames, fps), region, lines.join(QStringLiteral("<br/>")));
+                   .arg(ttmlTime(start + options.timecodeStart, fps), ttmlTime(start + frames + options.timecodeStart, fps),
+                        region, lines.join(QStringLiteral("<br/>")));
     }
     out += QStringLiteral("    </div>\n  </body>\n</tt>\n");
     return out;
@@ -605,8 +612,8 @@ QVariantList readScc(const QString &text, double fps) {
             flushRoll(now);
         }
         Memory &m = mode == PopOn ? hidden : displayed;
-        m[row][column] = c;
-        column = qMin(column + 1, 31);
+        m[row][qMin(column, 31)] = c;
+        column = qMin(column + 1, 32);
         if (mode == PaintOn) display(now);
     };
     const auto clear = [](Memory &m) { for (Row &r : m) r.fill(QChar()); };
@@ -835,10 +842,11 @@ QVariantList readItt(const QString &text, double fps, QString *language, bool *f
 
 ReadResult read(const QByteArray &raw, double fps, const QString &fileName, qint64 timecodeStart) {
     ReadResult result;
-    QString text = QString::fromUtf8(raw);
-    if (text.contains(QChar::ReplacementCharacter)) text = QString::fromLatin1(raw);   // not UTF-8: an old Latin-1 file
+    QStringDecoder decoder(QStringDecoder::Utf8);
+    QString text = decoder.decode(raw);
+    if (decoder.hasError()) text = QString::fromLatin1(raw);   // not UTF-8: an old Latin-1 file
     if (text.startsWith(QChar(0xFEFF))) text.remove(0, 1);
-    const QString head = text.left(512).trimmed();
+    const QString head = text.left(4096).trimmed();
     bool programmeTimed = false;
     if (head.startsWith(QStringLiteral("Scenarist_SCC"))) {
         result.format = QStringLiteral("scc");

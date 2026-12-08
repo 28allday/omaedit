@@ -291,49 +291,27 @@ Rectangle {
                     onDoubleActivated: root.soundOpened(modelData.path)
                     onContextRequested: soundMenu.popup()
                     onFavoriteToggled: function (on) { root.favoriteEdited(modelData.path, on) }
-                    // An internal drag: a ghost in the window overlay follows the
-                    // pointer (the list clips its rows) and carries the path for
-                    // the timeline's DropArea.
-                    Rectangle {
-                        id: ghost
-                        parent: C.Overlay.overlay
-                        width: Theme.wSoundWave * 4
-                        height: Theme.hSoundRow
-                        radius: Theme.rControl
-                        color: Theme.roleColor(modelData.category !== undefined ? modelData.category : "")
-                        border.color: Theme.dropValid
-                        border.width: Theme.hairline
-                        opacity: 0.85
-                        visible: dragHandler.active
-                        property string soundPath: modelData.path
-                        Drag.active: dragHandler.active
-                        Drag.keys: ["omaedit-sound"]
-                        Drag.hotSpot.x: width / 2
-                        Drag.hotSpot.y: height / 2
-                        Drag.source: ghost
-                        Text {
-                            anchors.fill: parent
-                            anchors.leftMargin: Theme.s1
-                            verticalAlignment: Text.AlignVCenter
-                            elide: Text.ElideRight
-                            text: modelData.name
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fsLabel
-                            color: Theme.textPrimary
-                        }
-                    }
+                    // An internal drag: the shared ghost in the window overlay
+                    // follows the pointer (the list clips its rows) and carries
+                    // the path for the timeline's DropArea.
                     DragHandler {
                         id: dragHandler
-                        target: ghost
+                        target: dragGhost
+                        onCanceled: dragGhost.dragging = false
                         onActiveChanged: {
                             if (active) {
                                 root.selectedPath = modelData.path
                                 root.soundDragStarted(modelData.path)
+                                dragGhost.soundPath = modelData.path
+                                dragGhost.soundName = modelData.name
+                                dragGhost.dragCategory = modelData.category !== undefined ? modelData.category : ""
                                 var p = parent.mapToItem(C.Overlay.overlay, centroid.pressPosition.x, centroid.pressPosition.y)
-                                ghost.x = p.x - ghost.width / 2
-                                ghost.y = p.y - ghost.height / 2
+                                dragGhost.x = p.x - dragGhost.width / 2
+                                dragGhost.y = p.y - dragGhost.height / 2
+                                dragGhost.dragging = true
                             } else {
-                                ghost.Drag.drop()
+                                dragGhost.Drag.drop()
+                                dragGhost.dragging = false
                             }
                         }
                     }
@@ -435,6 +413,38 @@ Rectangle {
         }
     }
 
+    Rectangle {
+        id: dragGhost
+        parent: C.Overlay.overlay
+        width: Theme.wSoundWave * 4
+        height: Theme.hSoundRow
+        radius: Theme.rControl
+        color: Theme.roleColor(dragCategory)
+        border.color: Theme.dropValid
+        border.width: Theme.hairline
+        opacity: 0.85
+        visible: dragging
+        property bool dragging: false
+        property string soundPath: ""
+        property string soundName: ""
+        property string dragCategory: ""
+        Drag.active: dragging
+        Drag.keys: ["omaedit-sound"]
+        Drag.hotSpot.x: width / 2
+        Drag.hotSpot.y: height / 2
+        Drag.source: dragGhost
+        Text {
+            anchors.fill: parent
+            anchors.leftMargin: Theme.s1
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+            text: dragGhost.soundName
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fsLabel
+            color: Theme.textPrimary
+        }
+    }
+
     ContextMenu {
         id: soundMenu
         MenuAction { text: qsTr("Audition"); iconName: "play"; onTriggered: root.audition(root.selectedPath) }
@@ -445,7 +455,7 @@ Rectangle {
             iconName: "star"
             onTriggered: root.favoriteEdited(root.selectedPath, !(root.selectedSound() && root.selectedSound().favorite))
         }
-        C.Menu {
+        ContextMenu {
             title: qsTr("Category")
             Repeater {
                 model: Theme.roleNames.slice(0, 6)
@@ -461,7 +471,7 @@ Rectangle {
             MenuAction { text: qsTr("Automatic"); onTriggered: root.categoryEdited(root.selectedPath, "") }
         }
         C.MenuSeparator {}
-        C.Menu {
+        ContextMenu {
             title: qsTr("Folders")
             Repeater {
                 model: root.folders
@@ -487,8 +497,10 @@ Rectangle {
         modal: true
         anchors.centerIn: C.Overlay.overlay
         standardButtons: C.Dialog.Ok | C.Dialog.Cancel
+        Component.onCompleted: standardButton(C.Dialog.Ok).enabled = Qt.binding(function () { return collectionName.text.trim() !== "" })
         onAccepted: {
-            root.collectionAdded(collectionName.text, search.text, root.category)
+            const trimmed = collectionName.text.trim()
+            if (trimmed !== "") root.collectionAdded(trimmed, search.text, root.category)
             collectionName.text = ""
         }
         onOpened: collectionName.forceActiveFocus()

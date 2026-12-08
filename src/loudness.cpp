@@ -24,7 +24,6 @@ const double kTpCoeffs[kTpPhases][kTpTaps] = {
      0.0332031250000, -0.0196533203125, 0.0109863281250, 0.0017089843750}};
 
 constexpr int kMomentaryHops = 4;   // 400 ms
-constexpr int kShortTermHops = 30;  // 3 s
 constexpr double kAbsoluteGate = -70.0;
 
 // The value `p` of the way through `values` in order (between two of them,
@@ -67,17 +66,25 @@ void LoudnessMeter::reset(int sampleRate, int channels) {
     m_hopFrames = std::max(1, m_rate / 10);
     m_hopFill = 0;
     m_hopSum.assign(size_t(m_channels), 0.0);
-    m_hopPowers.clear();
+    m_hopRing.fill(0.0);
+    m_hopCount = 0;
     m_momentaryBlocks.clear();
-    m_shortTermBlocks.clear();
-    m_momentaryLufs.clear();
     m_shortTermLufs.clear();
+    m_momentaryAbsSum = 0.0;
+    m_shortTermAbsSum = 0.0;
+    m_lastMomentary = silence();
+    m_lastShortTerm = silence();
+    m_cachedIntegrated = silence();
+    m_cachedRange = 0.0;
+    m_integratedDirty = false;
+    m_rangeDirty = false;
     m_history.clear();
     m_momentaryMax = silence();
     m_shortTermMax = silence();
     m_samplePeak = 0.0;
     m_truePeak = 0.0;
-    m_tpHistory.assign(size_t(m_channels), std::vector<float>(kTpTaps, 0.0f));
+    m_tpHistory.assign(size_t(m_channels), {});
+    m_tpPos = 0;
 }
 
 // The K-weighting pair, derived for the sample rate (libebur128's
@@ -118,37 +125,40 @@ void LoudnessMeter::designFilters() {
 void LoudnessMeter::push(const int16_t *interleaved, int frames) {
     if (!interleaved || frames <= 0)
         return;
-    std::vector<float> buffer(size_t(frames) * size_t(m_channels));
-    for (size_t i = 0; i < buffer.size(); ++i)
-        buffer[i] = float(interleaved[i]) / 32768.0f;
-    push(buffer.data(), frames);
+    const size_t total = size_t(frames) * size_t(m_channels);
+    if (m_intScratch.size() < total)
+        m_intScratch.resize(total);
+    for (size_t i = 0; i < total; ++i)
+        m_intScratch[i] = float(interleaved[i]) / 32768.0f;
+    push(m_intScratch.data(), frames);
 }
 
 void LoudnessMeter::push(const float *interleaved, int frames) {
     if (!interleaved || frames <= 0)
         return;
     for (int n = 0; n < frames; ++n) {
+        m_tpPos = m_tpPos == 0 ? kTpTaps - 1 : m_tpPos - 1;
         for (int c = 0; c < m_channels; ++c) {
             const float x = interleaved[size_t(n) * size_t(m_channels) + size_t(c)];
             // Peaks on the raw signal.
             const double ax = std::fabs(double(x));
             if (ax > m_samplePeak)
                 m_samplePeak = ax;
-            std::vector<float> &hist = m_tpHistory[size_t(c)];
-            std::rotate(hist.rbegin(), hist.rbegin() + 1, hist.rend());
-            hist[0] = x;
+            auto &hist = m_tpHistory[size_t(c)];
+            hist[size_t(m_tpPos)] = hist[size_t(m_tpPos + kTpTaps)] = x;
+            const float *w = hist.data() + m_tpPos;
             for (int p = 0; p < kTpPhases; ++p) {
                 double acc = 0.0;
                 for (int k = 0; k < kTpTaps; ++k)
-                    acc += kTpCoeffs[p][k] * double(hist[size_t(k)]);
+                    acc += kTpCoeffs[p][k] * double(w[k]);
                 const double aa = std::fabs(acc);
                 if (aa > m_truePeak)
                     m_truePeak = aa;
             }
             // K-weighted power.
             if (m_weights[size_t(c)] > 0.0) {
-                const double w = m_highpass[size_t(c)].run(m_shelf[size_t(c)].run(double(x)));
-                m_hopSum[size_t(c)] += w * w;
+                const double kw = m_highpass[size_t(c)].run(m_shelf[size_t(c)].run(double(x)));
+                m_hopSum[size_t(c)] += kw * kw;
             }
         }
         if (++m_hopFill >= m_hopFrames)
@@ -163,30 +173,38 @@ void LoudnessMeter::endHop() {
         m_hopSum[size_t(c)] = 0.0;
     }
     m_hopFill = 0;
-    m_hopPowers.push_back(power);
-    const size_t hops = m_hopPowers.size();
-    if (hops >= size_t(kMomentaryHops)) {
+    m_hopRing[size_t(m_hopCount % kShortTermHops)] = power;
+    ++m_hopCount;
+    if (m_hopCount >= kMomentaryHops) {
         double sum = 0.0;
-        for (size_t i = hops - size_t(kMomentaryHops); i < hops; ++i)
-            sum += m_hopPowers[i];
+        for (int i = kMomentaryHops; i > 0; --i)
+            sum += m_hopRing[size_t((m_hopCount - i) % kShortTermHops)];
         const double block = sum / double(kMomentaryHops);
-        m_momentaryBlocks.push_back(block);
         const double lufs = toLufs(block);
-        m_momentaryLufs.push_back(lufs);
+        m_lastMomentary = lufs;
         m_momentaryMax = std::max(m_momentaryMax, lufs);
+        if (lufs > kAbsoluteGate) {
+            m_momentaryBlocks.push_back(block);
+            m_momentaryAbsSum += block;
+            m_integratedDirty = true;
+        }
         m_history.push_back(float(lufs));
-        if (int(m_history.size()) > m_historyLimit)
-            m_history.erase(m_history.begin(),
-                            m_history.begin() + (int(m_history.size()) - m_historyLimit));
+        while (m_historyLimit >= 0 && int(m_history.size()) > m_historyLimit)
+            m_history.pop_front();
     }
-    if (hops >= size_t(kShortTermHops)) {
+    if (m_hopCount >= kShortTermHops) {
         double sum = 0.0;
-        for (size_t i = hops - size_t(kShortTermHops); i < hops; ++i)
-            sum += m_hopPowers[i];
+        for (int i = kShortTermHops; i > 0; --i)
+            sum += m_hopRing[size_t((m_hopCount - i) % kShortTermHops)];
         const double block = sum / double(kShortTermHops);
-        m_shortTermBlocks.push_back(block);
-        m_shortTermLufs.push_back(toLufs(block));
-        m_shortTermMax = std::max(m_shortTermMax, m_shortTermLufs.back());
+        const double lufs = toLufs(block);
+        m_lastShortTerm = lufs;
+        m_shortTermMax = std::max(m_shortTermMax, lufs);
+        if (lufs > kAbsoluteGate) {
+            m_shortTermLufs.push_back(lufs);
+            m_shortTermAbsSum += block;
+            m_rangeDirty = true;
+        }
     }
 }
 
@@ -196,80 +214,54 @@ double LoudnessMeter::toLufs(double power) {
     return std::max(silence(), -0.691 + 10.0 * std::log10(power));
 }
 
-double LoudnessMeter::momentary() const {
-    if (m_momentaryBlocks.empty())
-        return silence();
-    return toLufs(m_momentaryBlocks.back());
-}
+double LoudnessMeter::momentary() const { return m_lastMomentary; }
 
-double LoudnessMeter::shortTerm() const {
-    if (m_shortTermBlocks.empty())
-        return silence();
-    return toLufs(m_shortTermBlocks.back());
-}
-
-// Mean power of the blocks that pass the absolute gate and then the
-// relative gate `relativeGateLu` below the absolute-gated mean. `lufs` holds
-// each block's loudness, worked out once when the block was made.
-double LoudnessMeter::gatedMean(const std::vector<double> &blocks, const std::vector<double> &lufs, double relativeGateLu,
-                                double *outCount) {
-    double sum = 0.0;
-    int count = 0;
-    for (size_t i = 0; i < blocks.size(); ++i) {
-        if (lufs[i] > kAbsoluteGate) {
-            sum += blocks[i];
-            ++count;
-        }
-    }
-    if (outCount)
-        *outCount = 0;
-    if (count == 0)
-        return 0.0;
-    const double relativeGate = toLufs(sum / count) - relativeGateLu;
-    sum = 0.0;
-    count = 0;
-    for (size_t i = 0; i < blocks.size(); ++i) {
-        const double l = lufs[i];
-        if (l > kAbsoluteGate && l > relativeGate) {
-            sum += blocks[i];
-            ++count;
-        }
-    }
-    if (outCount)
-        *outCount = count;
-    return count > 0 ? sum / count : 0.0;
-}
+double LoudnessMeter::shortTerm() const { return m_lastShortTerm; }
 
 double LoudnessMeter::integrated() const {
-    double count = 0;
-    const double mean = gatedMean(m_momentaryBlocks, m_momentaryLufs, 10.0, &count);
-    return count > 0 ? toLufs(mean) : silence();
+    if (!m_integratedDirty)
+        return m_cachedIntegrated;
+    m_integratedDirty = false;
+    if (m_momentaryBlocks.empty()) {
+        m_cachedIntegrated = silence();
+        return m_cachedIntegrated;
+    }
+    const double absMean = m_momentaryAbsSum / double(m_momentaryBlocks.size());
+    const double relativePower = absMean * 0.1; // -10 LU relative gate in power
+    double sum = 0.0;
+    size_t count = 0;
+    for (const double block : m_momentaryBlocks) {
+        if (block > relativePower) {
+            sum += block;
+            ++count;
+        }
+    }
+    m_cachedIntegrated = count > 0 ? toLufs(sum / double(count)) : silence();
+    return m_cachedIntegrated;
 }
 
 double LoudnessMeter::range() const {
-    if (m_shortTermBlocks.empty())
-        return 0.0;
-    double sum = 0.0;
-    int count = 0;
-    for (size_t i = 0; i < m_shortTermBlocks.size(); ++i) {
-        if (m_shortTermLufs[i] > kAbsoluteGate) {
-            sum += m_shortTermBlocks[i];
-            ++count;
-        }
+    if (!m_rangeDirty)
+        return m_cachedRange;
+    m_rangeDirty = false;
+    if (m_shortTermLufs.empty()) {
+        m_cachedRange = 0.0;
+        return m_cachedRange;
     }
-    if (count == 0)
-        return 0.0;
-    const double relativeGate = toLufs(sum / count) - 20.0;
+    const double relativeGate = toLufs(m_shortTermAbsSum / double(m_shortTermLufs.size())) - 20.0;
     std::vector<double> kept;
-    kept.reserve(size_t(count));
+    kept.reserve(m_shortTermLufs.size());
     for (const double l : m_shortTermLufs) {
-        if (l > kAbsoluteGate && l > relativeGate)
+        if (l > relativeGate)
             kept.push_back(l);
     }
-    if (kept.size() < 2)
-        return 0.0;
+    if (kept.size() < 2) {
+        m_cachedRange = 0.0;
+        return m_cachedRange;
+    }
     const double low = percentile(kept, 0.10);
-    return std::max(0.0, percentile(kept, 0.95) - low);
+    m_cachedRange = std::max(0.0, percentile(kept, 0.95) - low);
+    return m_cachedRange;
 }
 
 double LoudnessMeter::truePeak() const {
@@ -281,7 +273,7 @@ double LoudnessMeter::samplePeak() const {
 }
 
 double LoudnessMeter::seconds() const {
-    return double(m_hopPowers.size()) * 0.1 + double(m_hopFill) / double(m_rate);
+    return double(m_hopCount) * 0.1 + double(m_hopFill) / double(m_rate);
 }
 
 QList<float> LoudnessMeter::history() const {

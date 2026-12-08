@@ -15,14 +15,17 @@ Timeline::Track::Kind Timeline::trackKind(int track) const {
         return Track::Video;
     if (track == 0)
         return Track::Video;
-    edit::Playlist *pl = m_tracks[size_t(track)].playlist.get();
-    for (int i = 0; i < pl->count(); ++i) {
+    if (!m_tracks[size_t(track)].audioEntries.isEmpty())
+        return Track::Audio;
+    const edit::Playlist *pl = m_tracks[size_t(track)].playlist.get();
+    const int n = pl->count();
+    for (int i = 0; i < n; ++i) {
         if (pl->is_blank(i))
             continue;
-        std::unique_ptr<edit::ClipInfo> info(pl->clip_info(i));
-        if (!info || !info->producer)
+        std::unique_ptr<edit::Producer> cut(pl->get_clip(i));
+        if (!cut)
             continue;
-        return info->producer->get_int("omavid:audioOnly") != 0
+        return cut->parent().get_int("omavid:audioOnly") != 0
                    ? Track::Audio
                    : Track::Video;
     }
@@ -62,14 +65,23 @@ int Timeline::trackClipCount(int track) const {
 
 QVariantList Timeline::tracks() const {
     QVariantList list;
-    for (int i = 0; i < trackCount(); ++i) {
+    const int n = trackCount();
+    list.reserve(n);
+    int videoOrdinal = 0, audioOrdinal = 0;
+    for (int i = 0; i < n; ++i) {
         const Track &t = m_tracks[size_t(i)];
+        const Track::Kind kind = trackKind(i);
+        const int ordinal = kind == Track::Audio ? ++audioOrdinal : ++videoOrdinal;
+        const QString name = !t.name.isEmpty()
+            ? t.name
+            : (kind == Track::Audio ? QStringLiteral("A%1")
+                                    : QStringLiteral("V%1")).arg(ordinal);
         QVariantMap map;
         map.insert(QStringLiteral("index"), i);
-        map.insert(QStringLiteral("name"), trackName(i));
+        map.insert(QStringLiteral("name"), name);
         map.insert(QStringLiteral("kind"),
-                   trackKind(i) == Track::Audio ? QStringLiteral("audio")
-                                                : QStringLiteral("video"));
+                   kind == Track::Audio ? QStringLiteral("audio")
+                                        : QStringLiteral("video"));
         map.insert(QStringLiteral("locked"), t.locked);
         map.insert(QStringLiteral("disabled"), t.disabled);
         map.insert(QStringLiteral("muted"), t.muted);
@@ -77,7 +89,7 @@ QVariantList Timeline::tracks() const {
         map.insert(QStringLiteral("autoSelect"), t.autoSelect);
         map.insert(QStringLiteral("clips"), trackClipCount(i));
         map.insert(QStringLiteral("mix"), t.mix);
-        list.append(map);
+        list.append(std::move(map));
     }
     return list;
 }

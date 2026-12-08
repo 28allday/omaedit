@@ -98,7 +98,10 @@ bool Recorder::openSource() {
         setError(QStringLiteral("No audio input device."));
         return false;
     }
-    QAudioFormat format = m_format;
+    QAudioFormat format;
+    format.setSampleRate(48000);
+    format.setChannelCount(2);
+    format.setSampleFormat(QAudioFormat::Int16);
     if (!device.isFormatSupported(format))
         format = device.preferredFormat();
     if (format.sampleFormat() != QAudioFormat::Int16) {
@@ -127,10 +130,13 @@ void Recorder::closeSource() {
     closeMonitor();
     if (!m_source)
         return;
-    m_source->stop();
-    delete m_source;
-    m_source = nullptr;
+    if (m_device)
+        m_device->disconnect(this);
     m_device = nullptr;
+    QAudioSource *source = m_source;
+    m_source = nullptr;
+    source->stop();
+    source->deleteLater();
 }
 
 QList<float> Recorder::peaksOf(const QByteArray &s16, int channels) {
@@ -159,12 +165,18 @@ void Recorder::onReadyRead() {
     for (float p : peaks)
         level = qMax(level, double(p));
     m_level = level;
-    if (m_recording && !writeSamples(chunk))
+    if (m_recording && !writeSamples(chunk)) {
         stop();
-    if (m_monitoring && m_monitorDevice) {
-        auto output=AudioEngine::mapChannels(chunk,m_format.channelCount(),m_monitorMono ? QStringLiteral("mono") : m_monitorMapping);
-        const qint64 bytes=qMin<qint64>(output.size(),m_monitorSink->bytesFree());
-        if(bytes>0)m_monitorDevice->write(output.constData(),bytes);
+        if (!m_monitoring)
+            return;
+    }
+    if (m_monitoring && m_monitorDevice && m_monitorSink) {
+        auto output = AudioEngine::mapChannels(chunk, m_format.channelCount(),
+                                               m_monitorMono ? QStringLiteral("mono") : m_monitorMapping);
+        const qint64 frameBytes = qMax(1, m_format.bytesPerFrame());
+        const qint64 bytes = qMin<qint64>(output.size(), m_monitorSink->bytesFree()) / frameBytes * frameBytes;
+        if (bytes > 0)
+            m_monitorDevice->write(output.constData(), bytes);
     }
     emit levelChanged();
 }
@@ -294,7 +306,7 @@ void Recorder::openMonitor() {
     if(device.isNull() || !device.isFormatSupported(m_format)) {setError("The monitoring output cannot play the input format.");return;}
     m_monitorSink=new QAudioSink(device,m_format,this);
     m_monitorSink->setBufferSize(m_format.bytesForDuration(60000));
-    m_monitorSink->setVolume(m_monitorMuted?0.:(m_monitorDim?.1:1.));
+    m_monitorSink->setVolume(effectiveMonitorVolume());
     m_monitorDevice=m_monitorSink->start();
     if(!m_monitorDevice)setError("Could not start input monitoring.");
 }
@@ -302,5 +314,10 @@ void Recorder::setMonitorOptions(bool muted,bool dim,bool mono,const QString &ou
     bool change=output!=m_monitorOutput;
     m_monitorMuted=muted;m_monitorDim=dim;m_monitorMono=mono;m_monitorOutput=output;
     if(change && m_monitoring)openMonitor();
-    if(m_monitorSink)m_monitorSink->setVolume(muted?0.:(dim?.1:1.));
+    if(m_monitorSink)m_monitorSink->setVolume(effectiveMonitorVolume());
+}
+void Recorder::setMonitorVolume(double volume) {
+    m_monitorVolume = qBound(0.0, volume, 1.0);
+    if (m_monitorSink)
+        m_monitorSink->setVolume(effectiveMonitorVolume());
 }

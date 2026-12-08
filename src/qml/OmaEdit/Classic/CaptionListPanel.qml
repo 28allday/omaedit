@@ -330,15 +330,42 @@ Item {
                         Accessible.name: qsTr("Caption words")
                         // Enter keeps the words (one undo step); Shift+Enter
                         // a new line; Esc puts them back as they were.
+                        property bool escaped: false
+                        property string lastSent: ""
+                        Connections {
+                            target: rowItem
+                            function onModelDataChanged() {
+                                words.lastSent = ""
+                                if (!words.activeFocus) words.text = Qt.binding(function () { return rowItem.modelData.text })
+                            }
+                        }
+                        function commitText() {
+                            if (text !== rowItem.modelData.text && text !== lastSent) {
+                                lastSent = text
+                                backend.setCaptionText(rowItem.modelData.index, text)
+                            }
+                        }
                         function commit(event) {
                             if (event.modifiers & Qt.ShiftModifier) { event.accepted = false; return }
-                            if (text !== rowItem.modelData.text) backend.setCaptionText(rowItem.modelData.index, text)
+                            commitText()
                             words.focus = false
                         }
                         Keys.onReturnPressed: function (event) { commit(event) }
                         Keys.onEnterPressed: function (event) { commit(event) }
-                        Keys.onEscapePressed: { text = rowItem.modelData.text; words.focus = false }
-                        onActiveFocusChanged: if (activeFocus && !rowItem.chosen) root.choose(rowItem.modelData, false)
+                        Keys.onEscapePressed: {
+                            escaped = true
+                            lastSent = ""
+                            text = Qt.binding(function () { return rowItem.modelData.text })
+                            words.focus = false
+                        }
+                        onActiveFocusChanged: {
+                            if (activeFocus) {
+                                escaped = false
+                                if (!rowItem.chosen) root.choose(rowItem.modelData, false)
+                            } else if (!escaped) {
+                                commitText()
+                            }
+                        }
                     }
 
                     Label {
@@ -390,7 +417,7 @@ Item {
         MenuSeparator {}
         Ui.MenuAction {
             text: qsTr("Speakers…")
-            onTriggered: captionSpeakerDialog.openFor(win.clipCommands.selectedCaptionIndices())
+            onTriggered: captionSpeakerDialog.openFor(root.chosenIndices())
         }
         Ui.MenuAction {
             text: qsTr("Caption Rules…")

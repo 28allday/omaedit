@@ -3,7 +3,9 @@
 #include <QList>
 #include <QVariantMap>
 
+#include <array>
 #include <cstdint>
+#include <deque>
 #include <vector>
 
 // EBU R128 / ITU-R BS.1770-4 loudness meter, in-process, sample-rate
@@ -49,8 +51,9 @@ public:
     double samplePeak() const;  // dBFS, max so far
     double momentaryMax() const { return m_momentaryMax; }
     double shortTermMax() const { return m_shortTermMax; }
-    // Seconds of audio measured so far.
+    // Seconds of audio measured so far, and completed 100 ms hops.
     double seconds() const;
+    qint64 hopCount() const { return m_hopCount; }
     // Momentary values, one per 100 ms hop, oldest first (capped — the
     // last `historyLimit` hops are kept).
     QList<float> history() const;
@@ -78,8 +81,9 @@ private:
     void designFilters();
     void endHop();
     static double toLufs(double power);
-    static double gatedMean(const std::vector<double> &blocks, const std::vector<double> &lufs, double relativeGateLu,
-                            double *outCount = nullptr);
+
+    static constexpr int kShortTermHops = 30; // 3 s at 100 ms hops
+    static constexpr int kTpTaps = 12;
 
     int m_rate = 48000;
     int m_channels = 2;
@@ -89,20 +93,29 @@ private:
     int m_hopFrames = 4800;
     int m_hopFill = 0;
     std::vector<double> m_hopSum;           // per channel
-    // Per-hop powers (sum over channels of G_i * z_i), whole programme.
-    std::vector<double> m_hopPowers;
-    // Blocks: momentary = 4 hops, short-term = 30 hops.
-    std::vector<double> m_momentaryBlocks;  // power per 400 ms block, every hop
-    std::vector<double> m_shortTermBlocks;  // power per 3 s block, every hop
-    // Each block's loudness in LUFS, worked out as it is made: a reading
-    // gates and orders the blocks without taking a logarithm of each again.
-    std::vector<double> m_momentaryLufs, m_shortTermLufs;
-    std::vector<float> m_history;
+    // Fixed ring of the last 30 hop powers (3 s window).
+    std::array<double, kShortTermHops> m_hopRing{};
+    qint64 m_hopCount = 0;
+    // Blocks passing the -70 LUFS absolute gate: momentary power for
+    // integrated LUFS, short-term LUFS for loudness range.
+    std::vector<double> m_momentaryBlocks;
+    std::vector<double> m_shortTermLufs;
+    double m_momentaryAbsSum = 0.0;
+    double m_shortTermAbsSum = 0.0;
+    double m_lastMomentary = -100.0;
+    double m_lastShortTerm = -100.0;
+    mutable double m_cachedIntegrated = -100.0;
+    mutable double m_cachedRange = 0.0;
+    mutable bool m_integratedDirty = false;
+    mutable bool m_rangeDirty = false;
+    std::deque<float> m_history;
     int m_historyLimit = 3000;
     double m_momentaryMax = -100.0;
     double m_shortTermMax = -100.0;
     // Peaks.
     double m_samplePeak = 0.0;
     double m_truePeak = 0.0;
-    std::vector<std::vector<float>> m_tpHistory; // per channel, last 12 samples
+    std::vector<std::array<float, 2 * kTpTaps>> m_tpHistory; // double-buffered per-channel 12-tap ring
+    int m_tpPos = 0;
+    std::vector<float> m_intScratch;
 };

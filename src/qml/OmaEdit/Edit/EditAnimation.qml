@@ -420,7 +420,8 @@ Column {
         delegate: Column {
             id: keyRow
             required property int index
-            readonly property var modelData: root.keys[index]
+            readonly property var modelData: index >= 0 && index < root.keys.length ? root.keys[index] : ({ frame: 0, value: 0, interpolation: "linear" })
+            readonly property bool valid: index >= 0 && index < root.keys.length
             width: root.width
             Row {
                 width: parent.width
@@ -435,10 +436,10 @@ Column {
                     decimals: 0
                     label: qsTr("Keyframe frame")
                     suffix: qsTr("fr")
-                    value: modelData.frame
+                    value: keyRow.modelData.frame
                     Connections {
                         target: keyRow
-                        function onModelDataChanged() { frameValue.value = keyRow.modelData.frame }
+                        function onModelDataChanged() { if (keyRow.valid) frameValue.value = keyRow.modelData.frame }
                     }
                     // A scrub moves the key once, at its end (one undo step);
                     // it is followed by its original frame, not its row, and
@@ -453,12 +454,14 @@ Column {
                         root.commit(list);
                     }
                     onEditStarted: {
-                        origin = { frame: modelData.frame, value: modelData.value, interpolation: modelData.interpolation };
+                        if (!keyRow.valid) return;
+                        origin = { frame: keyRow.modelData.frame, value: keyRow.modelData.value, interpolation: keyRow.modelData.interpolation };
                         pending = undefined;
                     }
                     onEdited: function (value) {
+                        if (!keyRow.valid) return;
                         if (scrubbing) { pending = Math.round(value); return; }
-                        moveKey(modelData, Math.round(value));
+                        moveKey(keyRow.modelData, Math.round(value));
                     }
                     onEditFinished: {
                         if (pending !== undefined && origin && pending !== origin.frame) moveKey(origin, pending);
@@ -470,26 +473,26 @@ Column {
                     tip: qsTr("How the value travels out of this keyframe: even, stepped or eased")
                     width: Math.max(80, parent.width - 100 - Theme.hControl - 2 * Theme.s1)
                     model: [qsTr("Linear"), qsTr("Hold"), qsTr("Smooth")]
-                    currentIndex: Math.max(0, ["linear", "hold", "smooth"].indexOf(modelData.interpolation))
-                    onActivated: root.put(modelData.frame, modelData.value, ["linear", "hold", "smooth"][currentIndex])
+                    currentIndex: Math.max(0, ["linear", "hold", "smooth"].indexOf(keyRow.modelData.interpolation))
+                    onActivated: if (keyRow.valid) root.put(keyRow.modelData.frame, keyRow.modelData.value, ["linear", "hold", "smooth"][currentIndex])
                 }
                 IconButton {
                     iconName: "x"
                     text: qsTr("Delete keyframe")
-                    onClicked: root.commit(root.keys.filter(function (k, i) {
-                        return i !== index;
+                    onClicked: if (keyRow.valid) root.commit(root.keys.filter(function (k, i) {
+                        return i !== keyRow.index;
                     }))
                 }
             }
             NumberRow {
                 width: parent.width
                 label: qsTr("Value")
-                value: modelData.value
+                value: keyRow.modelData.value
                 from: root.minimum
                 to: root.maximum
                 decimals: 3
                 onValueEdited: function (v) {
-                    root.put(modelData.frame, v, modelData.interpolation);
+                    if (keyRow.valid) root.put(keyRow.modelData.frame, v, keyRow.modelData.interpolation);
                 }
             }
         }

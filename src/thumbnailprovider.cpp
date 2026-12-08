@@ -15,8 +15,7 @@ void ThumbnailProvider::insertScopes(int revision,const QList<QImage> &images){
 }
 void ThumbnailProvider::clearScopes(){QMutexLocker lock(&m_mutex);m_scopeBatches.clear();}
 void ThumbnailProvider::insert(const QString &key,const QImage &image){
-    QImage preview=image;
-    if(WorkingFrame::isTagged(preview))preview=WorkingFrame::fromTagged(preview).display({}).convertToFormat(QImage::Format_RGBA8888);
+    const QImage preview=WorkingFrame::shown(image);
     QMutexLocker lock(&m_mutex);
     m_images.insert(key,new QImage(preview),qMax(1,int((preview.sizeInBytes()+1023)/1024)));
 }
@@ -40,11 +39,19 @@ QImage ThumbnailProvider::requestImage(const QString &id,QSize *size,const QSize
         }
         if(size)*size=image.size();return image; // Never fetch stale scopes from disk.
     }
-    const auto key=id.section('?',0,0);QImage image;Source source;
-    {QMutexLocker lock(&m_mutex);if(const auto *cached=m_images.object(key))image=*cached;if(const auto *record=m_sources.object(key))source=*record;}
+    const auto key=id.section('?',0,0);Source source;
+    {
+        QMutexLocker lock(&m_mutex);
+        if(const auto *cached=m_images.object(key)){
+            const QImage hit=*cached;
+            if(size)*size=hit.size();
+            return hit;
+        }
+        if(const auto *record=m_sources.object(key))source=*record;
+    }
     const QString diskKey=source.path.isEmpty()?key:key+'|'+QString::fromUtf8(QJsonDocument::fromVariant(
         QVariantList{source.path,source.frame,source.width,source.inputTransform,source.workingManagement}).toJson(QJsonDocument::Compact));
-    if(image.isNull())image=ThumbnailDiskCache::read(diskKey);
+    QImage image=ThumbnailDiskCache::read(diskKey);
     if(image.isNull() && !source.path.isEmpty()){
         if(source.frame>=0){
             MediaPlayer player;
@@ -53,12 +60,26 @@ QImage ThumbnailProvider::requestImage(const QString &id,QSize *size,const QSize
                 player.setWorkingManagement(source.workingManagement);
                 image=player.frameAt(source.frame);
             }
+            if(!image.isNull()){
+                image=WorkingFrame::shown(image);
+                if(image.width()!=source.width)image=image.scaledToWidth(source.width,Qt::SmoothTransformation);
+            }
+        } else {
+            if(source.path.endsWith(".exr",Qt::CaseInsensitive)){
+                image=WorkingFrame::load(source.path).display({}).convertToFormat(QImage::Format_RGBA8888);
+            } else {
+                QImageReader reader(source.path);
+                const QSize natural=reader.size();
+                if(natural.isValid() && (natural.width()>source.width || natural.height()>source.width))
+                    reader.setScaledSize(natural.scaled(source.width,source.width,Qt::KeepAspectRatio).expandedTo(QSize(1,1)));
+                image=reader.read();
+            }
+            if(!image.isNull() && (image.width()>source.width || image.height()>source.width))
+                image=image.scaled(source.width,source.width,Qt::KeepAspectRatio,Qt::SmoothTransformation);
         }
-        else if(source.path.endsWith(".exr",Qt::CaseInsensitive))image=WorkingFrame::load(source.path).display({});
-        else {QImageReader reader(source.path);if(reader.size().isValid())reader.setScaledSize(reader.size().scaled(source.width,source.width,Qt::KeepAspectRatio));image=reader.read();}
-        if(!image.isNull()){image=image.scaledToWidth(source.width,Qt::SmoothTransformation);ThumbnailDiskCache::write(diskKey,image);}
+        if(!image.isNull())ThumbnailDiskCache::write(diskKey,image);
     }
-    if(WorkingFrame::isTagged(image))image=WorkingFrame::fromTagged(image).display({}).convertToFormat(QImage::Format_RGBA8888);
+    image=WorkingFrame::shown(image);
     if(!image.isNull())insert(key,image);
     if(size)*size=image.size();return image;
 }

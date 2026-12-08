@@ -18,7 +18,7 @@ Item {
     // shown, detached and fullscreen state).
     property int sizesVersion: 1
     readonly property bool detachedWindowActive: panels.some(function(p) {
-        return p.window.visible && p.window.active;
+        return !!p.window && p.window.visible && p.window.active;
     })
     readonly property bool fullscreenActive: panels.some(function(p) {
         return p.fullscreen;
