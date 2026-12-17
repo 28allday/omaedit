@@ -1926,6 +1926,14 @@
             <source>Mono</source>
             <translation>Mono</translation>
         </message>
+        <message>
+            <source>Export Current Frame (PNG)…</source>
+            <translation>Export Current Frame (PNG)…</translation>
+        </message>
+        <message>
+            <source>Export Current Frame (JPEG)…</source>
+            <translation>Export Current Frame (JPEG)…</translation>
+        </message>
     </context>
     <context>
         <name>AudioWaveform</name>
@@ -5598,13 +5606,13 @@
         </message>
         <message>
             <location line="+1"/>
-            <source>PNG or OpenEXR frame</source>
-            <translation>PNG or OpenEXR frame</translation>
+            <source>PNG, JPEG or OpenEXR image</source>
+            <translation>PNG, JPEG or OpenEXR image</translation>
         </message>
         <message>
             <location line="+68"/>
-            <source>OpenEXR frames need colour management. Switch the viewer&apos;s colour engine to OpenColorIO, or save a PNG.</source>
-            <translation>OpenEXR frames need colour management. Switch the viewer&apos;s colour engine to OpenColorIO, or save a PNG.</translation>
+            <source>OpenEXR frames need colour management. Switch the viewer&apos;s colour engine to OpenColorIO, or save a PNG or JPEG.</source>
+            <translation>OpenEXR frames need colour management. Switch the viewer&apos;s colour engine to OpenColorIO, or save a PNG or JPEG.</translation>
         </message>
         <message>
             <location line="+12"/>
@@ -5613,8 +5621,8 @@
         </message>
         <message>
             <location line="-17"/>
-            <source>Choose a .png or .exr filename.</source>
-            <translation>Choose a .png or .exr filename.</translation>
+            <source>Choose a .png, .jpg or .exr filename.</source>
+            <translation>Choose a .png, .jpg or .exr filename.</translation>
         </message>
         <message>
             <location line="+44"/>
@@ -9190,6 +9198,14 @@ Drag to change length</translation>
             <source>Next clip</source>
             <translation>Next clip</translation>
         </message>
+        <message>
+            <source>Export Current Frame (PNG)…</source>
+            <translation>Export Current Frame (PNG)…</translation>
+        </message>
+        <message>
+            <source>Export Current Frame (JPEG)…</source>
+            <translation>Export Current Frame (JPEG)…</translation>
+        </message>
     </context>
     <context>
         <name>ColorWheel</name>
@@ -9767,6 +9783,14 @@ Drag to change length</translation>
             <location line="+1"/>
             <source>Clear Range</source>
             <translation>Clear Range</translation>
+        </message>
+        <message>
+            <source>Export Current Frame (PNG)…</source>
+            <translation>Export Current Frame (PNG)…</translation>
+        </message>
+        <message>
+            <source>Export Current Frame (JPEG)…</source>
+            <translation>Export Current Frame (JPEG)…</translation>
         </message>
     </context>
     <context>
@@ -23523,6 +23547,14 @@ Drag to change length</translation>
             <location line="+19"/>
             <source>Full screen viewer</source>
             <translation>Full screen viewer</translation>
+        </message>
+        <message>
+            <source>Export Current Frame (PNG)…</source>
+            <translation>Export Current Frame (PNG)…</translation>
+        </message>
+        <message>
+            <source>Export Current Frame (JPEG)…</source>
+            <translation>Export Current Frame (JPEG)…</translation>
         </message>
     </context>
     <context>

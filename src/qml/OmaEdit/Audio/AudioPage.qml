@@ -256,6 +256,7 @@ AudioWorkspace {
     }
     onFxPresetDeleted: function (n) { win.fxPresets = win.fxPresets.filter(function (p) { return p.name !== n }) }
     onSnapshotRequested: win.grabStill()
+    onFrameExportFormatRequested: function (format) { page.layoutController.exitFullscreen(); if (backend.viewingSource) backend.viewTimeline(); backend.exportFrameDialog(format) }
 
     // A take that just landed: file it under its ADR cue.
     Connections {

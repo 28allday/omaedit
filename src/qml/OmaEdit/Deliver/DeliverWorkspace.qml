@@ -73,6 +73,7 @@ Item {
     signal folderRequested()
     signal rangeEdited(int rangeIn, int rangeOut)
     signal rangeCleared()
+    signal frameExportFormatRequested(string format)
     signal seekRequested(int frame)
     signal playToggled()
     signal shuttled(int direction)
@@ -476,6 +477,7 @@ Item {
                         onSeekRequested: function (f) { root.seekRequested(f) }
                         onRangeEdited: function (a, b) { root.rangeEdited(a, b) }
                         onRangeCleared: root.rangeCleared()
+                        onFrameExportFormatRequested: function (format) { root.frameExportFormatRequested(format) }
     
                         Loader {
                             anchors.fill: parent

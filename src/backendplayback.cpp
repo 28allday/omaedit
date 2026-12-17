@@ -8,6 +8,7 @@
 #include "audiotimingedit.h"
 #include "filepicker.h"
 #include <QFileInfo>
+#include <QPainter>
 #include <QSettings>
 #include <QSaveFile>
 #include <QJSValue>
@@ -270,12 +271,17 @@ void Backend::locateRecentProject(const QString &path) {
 static bool savesAsWorking(const QImage &frame) {
     return WorkingFrame::isTagged(frame) || !frame.text(QStringLiteral("omaedit.shown")).isEmpty();
 }
-void Backend::exportFrameDialog() {
+void Backend::exportFrameDialog(const QString &format) {
     const auto frame=m_viewingSource ? m_sourceFrame : m_frame;
     if(frame.isNull()) { m_backgroundTasks->post("warning",tr("No frame to export")); return; }
     pause(); m_exportFrameSource=m_viewingSource; m_chooserMode=ChooserMode::ExportFrame;
-    m_chooser->saveFile(tr("Export Current Frame"),projectName()+"-frame"+(savesAsWorking(frame)?".exr":".png"),
-        tr("PNG or OpenEXR frame"),{"*.png","*.exr"});
+    const auto wanted=format.trimmed().toLower();
+    const QString ext=(wanted==QLatin1String("jpg") || wanted==QLatin1String("jpeg")) ? QStringLiteral(".jpg")
+        : wanted==QLatin1String("exr") ? QStringLiteral(".exr")
+        : QStringLiteral(".png");
+    m_chooser->saveFile(tr("Export Current Frame"),projectName()+QStringLiteral("-frame")+ext,
+        tr("PNG, JPEG or OpenEXR image"),
+        {QStringLiteral("*.png"),QStringLiteral("*.jpg"),QStringLiteral("*.jpeg"),QStringLiteral("*.exr")});
 }
 void Backend::saveProgramFrame(const QString &path) { saveFrameImage(path,false); }
 // Waits for the worker, and so for everything queued to it: only for a caller
@@ -338,12 +344,13 @@ QVariantMap Backend::measuredScopeOptions() const {
 }
 QString Backend::frameExportProblem(const QString &path,bool source) const {
     const auto suffix=QFileInfo(path).suffix().toLower();
-    if(suffix!="png" && suffix!="exr") return tr("Choose a .png or .exr filename.");
+    if(suffix!="png" && suffix!="jpg" && suffix!="jpeg" && suffix!="exr")
+        return tr("Choose a .png, .jpg or .exr filename.");
     // A float OpenEXR holds scene-linear light, which only a managed frame
     // has; an unmanaged frame is display-encoded video.
     const auto frame=source ? m_sourceFrame : m_frame;
     if(suffix=="exr" && !frame.isNull() && !savesAsWorking(frame))
-        return tr("OpenEXR frames need colour management. Switch the viewer's colour engine to OpenColorIO, or save a PNG.");
+        return tr("OpenEXR frames need colour management. Switch the viewer's colour engine to OpenColorIO, or save a PNG or JPEG.");
     return {};
 }
 void Backend::saveFrameImage(const QString &path,bool source) {
@@ -360,7 +367,7 @@ void Backend::saveFrameImage(const QString &path,bool source) {
         emit frameExported(false,path); return;
     }
     const QString problem=frameExportProblem(path,source);
-    // A PNG is the frame as the project delivers it (as a frame of its
+    // A PNG or JPEG is the frame as the project delivers it (as a frame of its
     // export): Rec.709 unless the project says Rec.601 or Rec.2020.
     const int colourspace=m_projectSettings.value(QStringLiteral("colorspace")).toInt();
     const QString delivery=colourspace==2020?QStringLiteral("rec2020/rec709"):colourspace==601?QStringLiteral("rec601/rec709"):QStringLiteral("rec709/rec709");
@@ -368,12 +375,28 @@ void Backend::saveFrameImage(const QString &path,bool source) {
         QImage frame=shown;
         if(reduced) { const QImage whole=source ? m_worker->wholeSourceFrame(position) : m_worker->wholeFrame(position); if(!whole.isNull()) frame=whole; }
         QString error; const auto suffix=QFileInfo(path).suffix().toLower();
-        const bool linear=WorkingFrame::isTagged(frame),exr=suffix=="exr";
+        const bool linear=WorkingFrame::isTagged(frame),exr=suffix=="exr",jpeg=suffix=="jpg" || suffix=="jpeg";
         const auto working=linear ? WorkingFrame::fromTagged(frame,&error) : WorkingFrame{};
         bool ok=false;
         if(!problem.isEmpty()) error=problem;
         else if(exr) ok=working.save(path,{},&error);
-        else {
+        else if(jpeg) {
+            const auto converted=linear ? working.output(delivery,&error) : frame;
+            QImage rgb;
+            if(!converted.isNull()) {
+                if(converted.hasAlphaChannel()) {
+                    rgb=QImage(converted.size(),QImage::Format_RGB32);
+                    rgb.fill(Qt::black);
+                    QPainter painter(&rgb);
+                    painter.drawImage(0,0,converted.convertToFormat(QImage::Format_RGBA8888));
+                } else {
+                    rgb=converted.convertToFormat(QImage::Format_RGB32);
+                }
+            }
+            QSaveFile file(path);
+            ok=!rgb.isNull() && file.open(QIODevice::WriteOnly) && rgb.save(&file,"JPEG",95) && file.commit();
+            if(!ok && error.isEmpty()) error=file.errorString();
+        } else {
             const auto pixels=linear ? working.output(delivery,&error).convertToFormat(QImage::Format_RGBA64) : frame;
             QSaveFile file(path);
             // Quick compression (zlib level 1): the same pixels in a fraction

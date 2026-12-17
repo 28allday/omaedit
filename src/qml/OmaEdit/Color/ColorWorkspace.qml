@@ -97,6 +97,7 @@ Item {
     signal colorPickRequested(real fx, real fy, int modifiers)
     signal scopesActiveEdited(bool on)
     signal scopeOptionsEdited(var options)
+    signal frameExportFormatRequested(string format)
 
     // ── View state ──────────────────────────────────────────────────────────
     property string viewChannel: "rgb"
@@ -591,6 +592,7 @@ Item {
                         onEndRequested: root.seekRequested(Math.max(0, root.duration - 1))
                         onStepRequested: function (n) { root.stepRequested(n) }
                         onGrabRequested: root.grabRequested("", gallery.album)
+                        onFrameExportFormatRequested: function (format) { root.frameExportFormatRequested(format) }
                         onBypassAllToggled: function (on) { root.bypassToggled(on) }
                         onComparisonEdited: function (m) { root.comparisonEdited(m) }
                         onWipeEdited: function (f) { viewer.wipe = f }

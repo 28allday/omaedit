@@ -31,6 +31,7 @@ Rectangle {
     signal loopToggled(bool on)
     signal muteToggled(bool on)
     signal snapshotRequested()
+    signal frameExportFormatRequested(string format)
 
     color: Theme.windowBg
 
@@ -69,6 +70,8 @@ Rectangle {
         readonly property real fitW: Math.min(width, height * root.imageAspect)
         readonly property real fitH: fitW / root.imageAspect
         Rectangle {
+            id: audioStage
+            objectName: "audioViewerStage"
             anchors.centerIn: parent
             width: root.videoSurface !== null ? parent.width : parent.fitW
             height: root.videoSurface !== null ? parent.height : parent.fitH
@@ -77,6 +80,31 @@ Rectangle {
                 anchors.fill: parent
                 active: root.hasMedia && root.videoSurface !== null
                 sourceComponent: root.videoSurface
+            }
+            TapHandler {
+                id: audioViewerContextTap
+                objectName: "audioViewerContextTap"
+                acceptedButtons: Qt.RightButton
+                enabled: root.hasMedia
+                onTapped: function (ev) {
+                    audioViewerContextMenu.popup(audioStage, ev.position.x, ev.position.y)
+                }
+            }
+            ContextMenu {
+                id: audioViewerContextMenu
+                objectName: "audioViewerContextMenu"
+                MenuAction {
+                    text: qsTr("Export Current Frame (PNG)…")
+                    iconName: "camera"
+                    enabled: root.hasMedia
+                    onTriggered: root.frameExportFormatRequested("png")
+                }
+                MenuAction {
+                    text: qsTr("Export Current Frame (JPEG)…")
+                    iconName: "camera"
+                    enabled: root.hasMedia
+                    onTriggered: root.frameExportFormatRequested("jpg")
+                }
             }
             EmptyState {
                 anchors.centerIn: parent

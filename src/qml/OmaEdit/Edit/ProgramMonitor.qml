@@ -89,6 +89,8 @@ Rectangle {
     property bool multicam: false
     signal multicamToggled(bool on)
     signal frameExportRequested()
+    signal frameExportFormatRequested(string format)
+    property bool contextMenuBlocked: false
     // Comparison view: the owner wipes a "before" surface over the
     // picture; the monitor only carries the toggle and the split.
     property bool compareAvailable: false
@@ -255,8 +257,36 @@ Rectangle {
         // Stage overlays that belong to the monitor itself, kept above
         // whatever the owner placed on the stage.
         Item {
+            id: stageOverlay
             anchors.fill: stage
             clip: true
+
+            TapHandler {
+                id: stageContextTap
+                objectName: "monitorStageContextTap"
+                acceptedButtons: Qt.RightButton
+                enabled: root.hasMedia && !root.picking && !root.contextMenuBlocked
+                onTapped: function (ev) {
+                    stageContextMenu.popup(stageOverlay, ev.position.x, ev.position.y)
+                }
+            }
+
+            ContextMenu {
+                id: stageContextMenu
+                objectName: root.objectName !== "" ? root.objectName + "ContextMenu" : "viewerContextMenu"
+                MenuAction {
+                    text: qsTr("Export Current Frame (PNG)…")
+                    iconName: "camera"
+                    enabled: root.hasMedia
+                    onTriggered: root.frameExportFormatRequested("png")
+                }
+                MenuAction {
+                    text: qsTr("Export Current Frame (JPEG)…")
+                    iconName: "camera"
+                    enabled: root.hasMedia
+                    onTriggered: root.frameExportFormatRequested("jpg")
+                }
+            }
 
             MouseArea {
                 objectName: "keyPick"

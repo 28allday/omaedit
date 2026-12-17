@@ -96,6 +96,7 @@ DeliverWorkspace {
     onFolderRequested: backend.chooseRenderFolder()
     onRangeEdited: function (a, b) { win.timelineRangeIn = a; win.timelineRangeOut = b }
     onRangeCleared: { win.timelineRangeIn = -1; win.timelineRangeOut = -1 }
+    onFrameExportFormatRequested: function (format) { page.layoutController.exitFullscreen(); if (backend.viewingSource) backend.viewTimeline(); backend.exportFrameDialog(format) }
     onSeekRequested: function (f) { if (backend.viewingSource) backend.viewTimeline(); backend.seek(f) }
     onPlayToggled: Ui.Commands.trigger("transport.play")
     onShuttled: function(d) { Ui.Commands.trigger(d < 0 ? "transport.reverse" : "transport.forward") }

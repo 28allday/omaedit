@@ -29,6 +29,7 @@ Rectangle {
     signal seekRequested(int frame)
     signal rangeEdited(int rangeIn, int rangeOut)
     signal rangeCleared()
+    signal frameExportFormatRequested(string format)
 
     function tc(frame) { return timecoder ? timecoder(frame) : "00:00:00:00" }
     readonly property int effIn: rangeIn >= 0 ? rangeIn : 0
@@ -56,6 +57,7 @@ Rectangle {
 
     Rectangle {
         id: stageFrame
+        objectName: "deliveryViewerStage"
         anchors.top: sectionTitle.bottom
         anchors.left: parent.left
         anchors.right: parent.right
@@ -73,6 +75,33 @@ Rectangle {
             height: parent.height
             clip: true
             anchors.centerIn: parent
+        }
+
+        TapHandler {
+            id: deliveryViewerContextTap
+            objectName: "deliveryViewerContextTap"
+            acceptedButtons: Qt.RightButton
+            enabled: root.hasMedia
+            onTapped: function (ev) {
+                deliveryViewerContextMenu.popup(stageFrame, ev.position.x, ev.position.y)
+            }
+        }
+
+        ContextMenu {
+            id: deliveryViewerContextMenu
+            objectName: "deliveryViewerContextMenu"
+            MenuAction {
+                text: qsTr("Export Current Frame (PNG)…")
+                iconName: "camera"
+                enabled: root.hasMedia
+                onTriggered: root.frameExportFormatRequested("png")
+            }
+            MenuAction {
+                text: qsTr("Export Current Frame (JPEG)…")
+                iconName: "camera"
+                enabled: root.hasMedia
+                onTriggered: root.frameExportFormatRequested("jpg")
+            }
         }
 
         Column {

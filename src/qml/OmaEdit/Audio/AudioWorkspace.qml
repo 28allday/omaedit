@@ -152,6 +152,7 @@ Item {
     signal muteMonitoringToggled(bool on)
     signal monitorEdited(bool muted, bool dim, bool mono)
     signal snapshotRequested()
+    signal frameExportFormatRequested(string format)
 
     // ── View state ──────────────────────────────────────────────────────────
     property int selectedTrack: -1         // engine index; -2 master; -10-n bus n
@@ -398,6 +399,7 @@ Item {
                     monitorSettings: root.monitorSettings
                     onMonitorEdited: function (muted, dim, mono) { root.monitorEdited(muted, dim, mono) }
                     onSnapshotRequested: root.snapshotRequested()
+                    onFrameExportFormatRequested: function (format) { root.frameExportFormatRequested(format) }
                 }
             }
             DockPanel {

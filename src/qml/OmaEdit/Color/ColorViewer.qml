@@ -50,6 +50,7 @@ Rectangle {
     signal endRequested()
     signal stepRequested(int frames)
     signal grabRequested()
+    signal frameExportFormatRequested(string format)
     signal bypassAllToggled(bool on)
     signal comparisonEdited(string mode)
     signal wipeEdited(real fraction)
@@ -178,6 +179,31 @@ Rectangle {
                 onTapped: function (ev) {
                     const r = frame.imageRect, x = (ev.position.x - r.x) / r.width, y = (ev.position.y - r.y) / r.height
                     if (x >= 0 && x <= 1 && y >= 0 && y <= 1) root.colorPicked(x, y, pickTap.point.modifiers)
+                }
+            }
+            TapHandler {
+                id: colorViewerContextTap
+                objectName: "colorViewerContextTap"
+                acceptedButtons: Qt.RightButton
+                enabled: root.hasMedia && !root.picking
+                onTapped: function (ev) {
+                    colorViewerContextMenu.popup(frame, ev.position.x, ev.position.y)
+                }
+            }
+            ContextMenu {
+                id: colorViewerContextMenu
+                objectName: "colorViewerContextMenu"
+                MenuAction {
+                    text: qsTr("Export Current Frame (PNG)…")
+                    iconName: "camera"
+                    enabled: root.hasMedia
+                    onTriggered: root.frameExportFormatRequested("png")
+                }
+                MenuAction {
+                    text: qsTr("Export Current Frame (JPEG)…")
+                    iconName: "camera"
+                    enabled: root.hasMedia
+                    onTriggered: root.frameExportFormatRequested("jpg")
                 }
             }
             Rectangle { // picking banner

@@ -166,6 +166,7 @@ ColorWorkspace {
     onShuttled: function(d) { Ui.Commands.trigger(d < 0 ? "transport.reverse" : "transport.forward") }
     onStepRequested: function(n) { Ui.Commands.trigger(n < 0 ? "transport.previous-frame" : "transport.next-frame") }
     onGrabRequested: function (name, album) { backend.grabGradeStill(name, album) }
+    onFrameExportFormatRequested: function (format) { page.layoutController.exitFullscreen(); if (backend.viewingSource) backend.viewTimeline(); backend.exportFrameDialog(format) }
     onStillApplied: function (id, addrs) { backend.applyStill(id, addrs) }
     onStillRenamed: function (id, n) { backend.stills.rename(id, n) }
     onStillMoved: function (id, a) { backend.stills.setAlbum(id, a) }

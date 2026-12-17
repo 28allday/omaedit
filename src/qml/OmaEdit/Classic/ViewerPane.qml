@@ -204,7 +204,8 @@ Rectangle {
         Edit.ProgramMonitor {
             id: sourceMonitor
             objectName: "sourceMonitor"
-            onFrameExportRequested: backend.exportFrameDialog()
+            onFrameExportRequested: { if (classicLayout.layoutController) classicLayout.layoutController.exitFullscreen(); backend.exportFrameDialog() }
+            onFrameExportFormatRequested: function (format) { if (classicLayout.layoutController) classicLayout.layoutController.exitFullscreen(); backend.exportFrameDialog(format) }
             timecodeTaker: function (text) { return viewerPane.takeTimecode(text, true) }
             fullscreenAvailable: true
             onFullscreenRequested: classicLayout.layoutController.toggleViewerFullscreen()
@@ -352,7 +353,9 @@ Rectangle {
             multicam: backend.multicamMode
             onMulticamToggled: function (on) { backend.multicamMode = on }
             // (Beside a Source viewer this one is the timeline's, whichever was last played.)
-            onFrameExportRequested: { if (win.dualViewer && backend.viewingSource) backend.viewTimeline(); backend.exportFrameDialog() }
+            contextMenuBlocked: inlineTitleEditor.visible
+            onFrameExportRequested: { if (classicLayout.layoutController) classicLayout.layoutController.exitFullscreen(); if (win.dualViewer && backend.viewingSource) backend.viewTimeline(); backend.exportFrameDialog() }
+            onFrameExportFormatRequested: function (format) { if (classicLayout.layoutController) classicLayout.layoutController.exitFullscreen(); if (win.dualViewer && backend.viewingSource) backend.viewTimeline(); backend.exportFrameDialog(format) }
             compareAvailable: !showingSource && backend.hasVideo
             compare: backend.compareMode
             onCompareToggled: function (on) { backend.compareMode = on }

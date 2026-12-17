@@ -1176,7 +1176,7 @@ public:
     QVariantMap playbackStats() const;
     Q_INVOKABLE void setViewerOption(const QString &key, const QVariant &value);
     Q_INVOKABLE void resetPlaybackStats();
-    Q_INVOKABLE void exportFrameDialog();
+    Q_INVOKABLE void exportFrameDialog(const QString &format = {});
     Q_INVOKABLE void saveProgramFrame(const QString &path);
     // Why the shown frame cannot be saved at path, or empty when it can.
     QString frameExportProblem(const QString &path, bool source = false) const;

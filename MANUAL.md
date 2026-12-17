@@ -310,12 +310,14 @@ Displayed fps and dropped display frames measure frames painted by the viewer an
 frames replaced before painting; they are not a decoder benchmark. Counters reset
 on playback start and can also be reset manually.
 
-**Export Current Frame** saves a full-resolution PNG, or a float OpenEXR when
-colour management is on (the viewer's colour engine set to OpenColorIO);
-without it, choosing .exr explains this and nothing is written. PNG uses the
-standard sRGB output conversion; viewer zoom,
-guides and monitor looks are excluded. Dedicated external video-output devices
-remain unavailable; detachable/full-screen desktop viewers are supported.
+**Export Current Frame** (from the **File** menu, the viewer's camera button, or
+by right-clicking the viewer image) saves the current frame at full resolution as
+a PNG (the default), JPEG, or float OpenEXR when colour management is on (the
+viewer's colour engine set to OpenColorIO); without it, choosing .exr explains
+this and nothing is written. PNG and JPEG use the project's delivery colour
+output; viewer zoom, guides and monitor looks are excluded. Dedicated external
+video-output devices remain unavailable; detachable/full-screen desktop viewers
+are supported.
 
 ### Commands and keyboard shortcuts
 
